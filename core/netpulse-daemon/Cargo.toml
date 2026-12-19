@@ -1,0 +1,12 @@
+[package]
+name = "netpulse-daemon"
+version = "1.0.0"
+edition = "2021"
+description = "NetPulse rootless iOS networking daemon (Strict Proxy, Anti-DPI, Shaper, Smart DNS, API & Arabic Dashboard)"
+
+[dependencies]
+netpulse-core = { path = "../netpulse-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
