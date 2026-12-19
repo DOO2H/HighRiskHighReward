@@ -1,0 +1,14 @@
+[workspace]
+members = [
+    "core/netpulse-core",
+    "core/netpulse-daemon",
+    "core/netpulse-ctl",
+    "core/netpulse-probe",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
