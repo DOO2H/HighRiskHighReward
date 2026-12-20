@@ -2,92 +2,105 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT_DIR"
+DIST_DIR="$ROOT_DIR/dist"
+STAGE_DIR="$ROOT_DIR/build-stage"
+PKG_NAME="com.netpulse.ios"
+PKG_VER="1.0.0"
 
-VERSION="${NETPULSE_VERSION:-1.1.0}"
+echo "==> NetPulse iOS Rootless (Dopamine arm64) Build Script"
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+    echo "ERROR: Building iOS arm64 binaries + SwiftUI app requires macOS with Xcode SDK."
+    exit 1
+fi
+
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
-CC_IOS="$(xcrun --sdk iphoneos --find clang)"
-AR_IOS="$(xcrun --sdk iphoneos --find ar)"
-SWIFTC_IOS="$(xcrun --sdk iphoneos --find swiftc)"
+CLANG_BIN="$(xcrun --sdk iphoneos --find clang)"
+SWIFTC_BIN="$(xcrun --sdk iphoneos --find swiftc)"
 
-echo "==> [1/5] Cross-compiling Rust workspace for aarch64-apple-ios"
-export CC_aarch64_apple_ios="$CC_IOS"
-export AR_aarch64_apple_ios="$AR_IOS"
-export CFLAGS_aarch64_apple_ios="-arch arm64 -isysroot $SDK_PATH -miphoneos-version-min=15.0"
-export CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$CC_IOS"
-export CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C link-arg=-arch -C link-arg=arm64 -C link-arg=-isysroot -C link-arg=$SDK_PATH -C link-arg=-miphoneos-version-min=15.0"
+echo "==> Using iOS SDK: $SDK_PATH"
 
 rustup target add aarch64-apple-ios >/dev/null 2>&1 || true
-cargo build --release --target aarch64-apple-ios --workspace
 
-echo "==> [2/5] Compiling native SwiftUI app (NetPulse.app)"
-APP_STAGE="$ROOT_DIR/build_stage/var/jb/Applications/NetPulse.app"
-rm -rf "$ROOT_DIR/build_stage" "$ROOT_DIR/dist"
-mkdir -p "$APP_STAGE" "$ROOT_DIR/dist"
+export IPHONEOS_DEPLOYMENT_TARGET="15.0"
+export CC_aarch64_apple_ios="$CLANG_BIN"
+export CFLAGS_aarch64_apple_ios="-arch arm64 -isysroot $SDK_PATH -miphoneos-version-min=15.0"
+export CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$CLANG_BIN"
+export CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C link-arg=-arch -C link-arg=arm64 -C link-arg=-isysroot -C link-arg=$SDK_PATH -C link-arg=-framework -C link-arg=CoreFoundation -C link-arg=-framework -C link-arg=Security"
 
-"$SWIFTC_IOS" \
+echo "==> Building Rust workspace (netpulse-daemon, netpulse-ctl, netpulse-probe) for aarch64-apple-ios..."
+(
+    cd "$ROOT_DIR/core"
+    cargo build --release --target aarch64-apple-ios --workspace
+)
+
+BIN_DIR="$ROOT_DIR/core/target/aarch64-apple-ios/release"
+APP_OUT="$STAGE_DIR/app/NetPulse.app"
+rm -rf "$STAGE_DIR" "$DIST_DIR"
+mkdir -p "$APP_OUT" "$DIST_DIR"
+
+echo "==> Building SwiftUI NetPulse.app for arm64-apple-ios15.0..."
+"$SWIFTC_BIN" \
     -O \
     -sdk "$SDK_PATH" \
     -target arm64-apple-ios15.0 \
-    -parse-as-library \
     -framework SwiftUI \
+    -framework Combine \
     -framework Foundation \
-    "$ROOT_DIR/app/NetPulseApp/Sources/Models.swift" \
-    "$ROOT_DIR/app/NetPulseApp/Sources/NetPulseClient.swift" \
-    "$ROOT_DIR/app/NetPulseApp/Sources/ContentView.swift" \
-    "$ROOT_DIR/app/NetPulseApp/Sources/NetPulseApp.swift" \
-    -o "$APP_STAGE/NetPulse"
+    -framework UIKit \
+    "$ROOT_DIR"/app/NetPulseApp/Sources/*.swift \
+    -o "$APP_OUT/NetPulse"
 
-cp "$ROOT_DIR/app/NetPulseApp/Info.plist" "$APP_STAGE/Info.plist"
-
-echo "==> [3/5] Staging Rootless filesystem (/var/jb/...)"
-mkdir -p \
-    "$ROOT_DIR/build_stage/DEBIAN" \
-    "$ROOT_DIR/build_stage/var/jb/usr/libexec" \
-    "$ROOT_DIR/build_stage/var/jb/usr/bin" \
-    "$ROOT_DIR/build_stage/var/jb/Library/LaunchDaemons" \
-    "$ROOT_DIR/build_stage/var/jb/etc/netpulse" \
-    "$ROOT_DIR/build_stage/var/jb/var/log/netpulse"
-
-cp "$ROOT_DIR/packaging/rootless/DEBIAN/"* "$ROOT_DIR/build_stage/DEBIAN/"
-sed -i.bak "s/^Version:.*/Version: ${VERSION}/" "$ROOT_DIR/build_stage/DEBIAN/control"
-rm -f "$ROOT_DIR/build_stage/DEBIAN/control.bak"
-chmod 755 "$ROOT_DIR/build_stage/DEBIAN/postinst" "$ROOT_DIR/build_stage/DEBIAN/prerm" "$ROOT_DIR/build_stage/DEBIAN/postrm"
-
-cp "$ROOT_DIR/target/aarch64-apple-ios/release/netpulse-daemon" "$ROOT_DIR/build_stage/var/jb/usr/libexec/netpulse-daemon"
-cp "$ROOT_DIR/target/aarch64-apple-ios/release/netpulse-ctl" "$ROOT_DIR/build_stage/var/jb/usr/bin/netpulse-ctl"
-cp "$ROOT_DIR/target/aarch64-apple-ios/release/netpulse-probe" "$ROOT_DIR/build_stage/var/jb/usr/bin/netpulse-probe"
-cp "$ROOT_DIR/packaging/rootless/var/jb/Library/LaunchDaemons/com.netpulse.daemon.plist" \
-   "$ROOT_DIR/build_stage/var/jb/Library/LaunchDaemons/"
-cp "$ROOT_DIR/packaging/rootless/var/jb/etc/netpulse/config.toml" \
-   "$ROOT_DIR/build_stage/var/jb/etc/netpulse/config.toml"
-
-chmod 755 \
-    "$ROOT_DIR/build_stage/var/jb/usr/libexec/netpulse-daemon" \
-    "$ROOT_DIR/build_stage/var/jb/usr/bin/netpulse-ctl" \
-    "$ROOT_DIR/build_stage/var/jb/usr/bin/netpulse-probe" \
-    "$APP_STAGE/NetPulse"
-
-echo "==> [4/5] Signing Mach-O binaries with entitlements (ldid / codesign)"
-DAEMON_ENT="$ROOT_DIR/packaging/rootless/entitlements/daemon.entitlements"
-APP_ENT="$ROOT_DIR/packaging/rootless/entitlements/app.entitlements"
+cp "$ROOT_DIR/app/NetPulseApp/Info.plist" "$APP_OUT/Info.plist"
 
 sign_bin() {
-    local target_bin="$1"
+    local target="$1"
     local ent="$2"
     if command -v ldid >/dev/null 2>&1; then
-        ldid -S"$ent" "$target_bin"
+        ldid -S"$ent" "$target"
     else
-        codesign --force --sign - --entitlements "$ent" --timestamp=none "$target_bin"
+        codesign --force --sign - --entitlements "$ent" "$target"
     fi
 }
 
-sign_bin "$ROOT_DIR/build_stage/var/jb/usr/libexec/netpulse-daemon" "$DAEMON_ENT"
-sign_bin "$ROOT_DIR/build_stage/var/jb/usr/bin/netpulse-ctl" "$DAEMON_ENT"
-sign_bin "$ROOT_DIR/build_stage/var/jb/usr/bin/netpulse-probe" "$DAEMON_ENT"
-sign_bin "$APP_STAGE/NetPulse" "$APP_ENT"
+echo "==> Signing daemon, CLI tools, and SwiftUI app with Rootless entitlements..."
+sign_bin "$BIN_DIR/netpulse-daemon" "$ROOT_DIR/packaging/entitlements/daemon.plist"
+sign_bin "$BIN_DIR/netpulse-ctl" "$ROOT_DIR/packaging/entitlements/daemon.plist"
+sign_bin "$BIN_DIR/netpulse-probe" "$ROOT_DIR/packaging/entitlements/daemon.plist"
+sign_bin "$APP_OUT/NetPulse" "$ROOT_DIR/packaging/entitlements/app.plist"
 
-echo "==> [5/5] Building Rootless .deb package"
-OUT_DEB="$ROOT_DIR/dist/com.netpulse.ios_${VERSION}_iphoneos-arm64.deb"
-dpkg-deb -Zgzip -b "$ROOT_DIR/build_stage" "$OUT_DEB"
-echo "==> Done! Package created: $OUT_DEB"
+echo "==> Staging Rootless /var/jb Debian layout..."
+DEB_ROOT="$STAGE_DIR/deb"
+mkdir -p \
+    "$DEB_ROOT/DEBIAN" \
+    "$DEB_ROOT/var/jb/usr/bin" \
+    "$DEB_ROOT/var/jb/Applications" \
+    "$DEB_ROOT/var/jb/Library/LaunchDaemons" \
+    "$DEB_ROOT/var/jb/etc/netpulse"
+
+cp "$ROOT_DIR/packaging/DEBIAN/control" "$DEB_ROOT/DEBIAN/control"
+cp "$ROOT_DIR/packaging/DEBIAN/postinst" "$DEB_ROOT/DEBIAN/postinst"
+cp "$ROOT_DIR/packaging/DEBIAN/prerm" "$DEB_ROOT/DEBIAN/prerm"
+cp "$ROOT_DIR/packaging/DEBIAN/postrm" "$DEB_ROOT/DEBIAN/postrm"
+chmod 0755 "$DEB_ROOT/DEBIAN/postinst" "$DEB_ROOT/DEBIAN/prerm" "$DEB_ROOT/DEBIAN/postrm"
+
+cp "$BIN_DIR/netpulse-daemon" "$DEB_ROOT/var/jb/usr/bin/"
+cp "$BIN_DIR/netpulse-ctl" "$DEB_ROOT/var/jb/usr/bin/"
+cp "$BIN_DIR/netpulse-probe" "$DEB_ROOT/var/jb/usr/bin/"
+chmod 0755 "$DEB_ROOT"/var/jb/usr/bin/netpulse-*
+
+cp -R "$APP_OUT" "$DEB_ROOT/var/jb/Applications/NetPulse.app"
+cp "$ROOT_DIR/packaging/launchd/com.netpulse.daemon.plist" "$DEB_ROOT/var/jb/Library/LaunchDaemons/"
+chmod 0644 "$DEB_ROOT/var/jb/Library/LaunchDaemons/com.netpulse.daemon.plist"
+
+DEB_FILE="$DIST_DIR/${PKG_NAME}_${PKG_VER}_iphoneos-arm64.deb"
+echo "==> Packaging Rootless .deb: $DEB_FILE"
+if command -v dpkg-deb >/dev/null 2>&1; then
+    dpkg-deb -Zgzip --root-owner-group -b "$DEB_ROOT" "$DEB_FILE"
+else
+    echo "WARNING: dpkg-deb not installed; install via 'brew install dpkg' to emit .deb."
+fi
+
+echo "==> Exporting standalone Phase 0 netpulse-probe binary to $DIST_DIR/netpulse-probe"
+cp "$BIN_DIR/netpulse-probe" "$DIST_DIR/netpulse-probe"
+echo "==> Done!"
