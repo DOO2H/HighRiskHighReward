@@ -18,11 +18,11 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
-use tokio::time::{sleep, Duration};
+use tokio::time::{sleep, Duration, Instant};
 
 struct AppContext {
     config_path: PathBuf,
-    config: RwLock<NetPulseConfig>,
+    config: Arc<RwLock<NetPulseConfig>>,
     state: RwLock<RuntimeState>,
     geo: GeoDb,
     caps: RwLock<CapabilityReport>,
@@ -40,6 +40,34 @@ fn parse_config_path() -> PathBuf {
     PathBuf::from(DEFAULT_CONFIG_PATH)
 }
 
+async fn apply_system_config(cfg: NetPulseConfig, nat64: bool) -> String {
+    let keep_awake = cfg.performance.anti_lockscreen_throttle;
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let _ = darwin::keep_awake_set(keep_awake);
+            if cfg.safe_standby {
+                pf::flush_pf_anchor()
+            } else {
+                pf::apply_pf_anchor(&cfg, nat64, false).message
+            }
+        }),
+    )
+    .await;
+
+    match res {
+        Ok(Ok(msg)) => msg,
+        Ok(Err(e)) => format!("تم حفظ الإعدادات (تعذر تطبيق النظام: {e})"),
+        Err(_) => "تم حفظ الإعدادات (انتهت مهلة تطبيق PF وسيعمل البروكسي الصريح).".to_string(),
+    }
+}
+
+async fn save_config_blocking(cfg: NetPulseConfig, path: PathBuf) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || cfg.save(&path))
+        .await
+        .map_err(|e| format!("save task panicked: {e}"))?
+}
+
 #[tokio::main]
 async fn main() {
     let config_path = parse_config_path();
@@ -47,71 +75,22 @@ async fn main() {
     let _ = cfg.save(&config_path);
 
     let caps = darwin::probe_capabilities();
-    if cfg.performance.anti_lockscreen_throttle {
-        let _ = darwin::keep_awake_set(true);
-    }
+    let nat64 = caps.nat64_v6_found && !caps.nat64_v4_found;
 
     let ctx = Arc::new(AppContext {
         config_path,
-        config: RwLock::new(cfg.clone()),
+        config: Arc::new(RwLock::new(cfg.clone())),
         state: RwLock::new(RuntimeState::new()),
         geo: GeoDb::new(),
-        caps: RwLock::new(caps.clone()),
+        caps: RwLock::new(caps),
     });
 
-    if !cfg.safe_standby {
-        let nat64 = caps.nat64_v6_found && !caps.nat64_v4_found;
-        let res = pf::apply_pf_anchor(&cfg, nat64, false);
-        ctx.state.write().await.last_pf_message = res.message;
-    }
-
-    {
-        let ctx_dm = Arc::clone(&ctx);
-        tokio::spawn(async move {
-            loop {
-                sleep(Duration::from_secs(1)).await;
-                let should_revert = {
-                    let st = ctx_dm.state.read().await;
-                    st.deadman_deadline_unix
-                        .map(|dl| now_unix_secs() >= dl)
-                        .unwrap_or(false)
-                };
-                if should_revert {
-                    let prev_cfg = {
-                        let mut st = ctx_dm.state.write().await;
-                        st.deadman_deadline_unix = None;
-                        st.previous_safe_config.take()
-                    };
-                    if let Some(prev) = prev_cfg {
-                        *ctx_dm.config.write().await = prev.clone();
-                        let _ = prev.save(&ctx_dm.config_path);
-                        let msg = if prev.safe_standby {
-                            pf::flush_pf_anchor()
-                        } else {
-                            let c = ctx_dm.caps.read().await.clone();
-                            let nat64 = c.nat64_v6_found && !c.nat64_v4_found;
-                            pf::apply_pf_anchor(&prev, nat64, false).message
-                        };
-                        ctx_dm.state.write().await.last_pf_message =
-                            format!("تم التراجع التلقائي (Dead-Man's Switch): {msg}");
-                    }
-                }
-            }
-        });
-    }
+    let init_msg = apply_system_config(cfg.clone(), nat64).await;
+    ctx.state.write().await.last_pf_message = init_msg;
 
     if cfg.dns.enabled {
         let dns_bind = format!("0.0.0.0:{}", cfg.dns.listen_port);
-        let cfg_arc = Arc::new(RwLock::new(cfg.clone()));
-        let ctx_sync = Arc::clone(&ctx);
-        let cfg_sync = Arc::clone(&cfg_arc);
-        tokio::spawn(async move {
-            loop {
-                sleep(Duration::from_secs(2)).await;
-                let latest = ctx_sync.config.read().await.clone();
-                *cfg_sync.write().await = latest;
-            }
-        });
+        let cfg_arc = Arc::clone(&ctx.config);
         tokio::spawn(async move {
             if let Err(e) = dns::run_smart_dns_server(dns_bind, cfg_arc).await {
                 eprintln!("[netpulse-dns] {e}");
@@ -182,6 +161,7 @@ async fn main() {
             if let Ok(listener) = TcpListener::bind((bind_ip.as_str(), port)).await {
                 loop {
                     if let Ok((stream, _peer)) = listener.accept().await {
+                        let _ = stream.set_nodelay(true);
                         let c = Arc::clone(&ctx_api);
                         tokio::spawn(async move {
                             let _ = handle_api_client(c, stream).await;
@@ -295,9 +275,13 @@ async fn relay_bidirectional(
             }
         });
 
-    let mut upstream = TcpStream::connect((connect_host.as_str(), target_port))
-        .await
-        .map_err(|e| format!("upstream connect failed: {e}"))?;
+    let mut upstream = tokio::time::timeout(
+        Duration::from_secs(10),
+        TcpStream::connect((connect_host.as_str(), target_port)),
+    )
+    .await
+    .map_err(|_| "upstream connect timeout".to_string())?
+    .map_err(|e| format!("upstream connect failed: {e}"))?;
 
     let is_client_flow = !peer.ip().is_loopback();
     let detected_uplink = ctx.caps.read().await.detected_uplink.clone();
@@ -359,16 +343,20 @@ async fn relay_bidirectional(
 
     let ctx_up = Arc::clone(&ctx);
     let rule_up = rule.clone();
-    let up_task = tokio::spawn(async move {
+    let mut up_task = tokio::spawn(async move {
         let mut tb = rule_up.as_ref().and_then(|r| r.upload_bps).map(TokenBucket::new);
         let mut rng = FastRng::new();
         let mut buf = vec![0u8; 32 * 1024];
         let mut first_packet = initial_payload.is_empty();
+        let mut pending_bytes = 0u64;
+        let mut last_flush = Instant::now();
+        let mut was_killed = false;
 
         loop {
             {
                 let st = ctx_up.state.read().await;
                 if st.killed_ids.contains(&conn_id) {
+                    was_killed = true;
                     break;
                 }
                 if st.frozen_ids.contains(&conn_id) {
@@ -382,9 +370,14 @@ async fn relay_bidirectional(
                 .as_ref()
                 .map(|b| b.recommended_chunk_size().min(buf.len()))
                 .unwrap_or(buf.len());
-            let n = match c_read.read(&mut buf[..max_read]).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
+            let n = match tokio::time::timeout(
+                Duration::from_secs(180),
+                c_read.read(&mut buf[..max_read]),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => n,
             };
 
             if let Some(ref mut bucket) = tb {
@@ -407,29 +400,45 @@ async fn relay_bidirectional(
             if write_res.is_err() {
                 break;
             }
+
+            pending_bytes = pending_bytes.saturating_add(n as u64);
+            if pending_bytes >= 65_536 || last_flush.elapsed() >= Duration::from_millis(250) {
+                if let Ok(mut st) = ctx_up.state.try_write() {
+                    st.add_traffic(conn_id, pending_bytes, 0, upstream_srtt);
+                    pending_bytes = 0;
+                    last_flush = Instant::now();
+                }
+            }
+        }
+        if pending_bytes > 0 {
             ctx_up
                 .state
                 .write()
                 .await
-                .add_traffic(conn_id, n as u64, 0, upstream_srtt);
+                .add_traffic(conn_id, pending_bytes, 0, upstream_srtt);
         }
         let _ = u_write.shutdown().await;
+        was_killed
     });
 
     let ctx_dn = Arc::clone(&ctx);
     let rule_dn = rule;
-    let dn_task = tokio::spawn(async move {
+    let mut dn_task = tokio::spawn(async move {
         let mut tb = rule_dn
             .as_ref()
             .and_then(|r| r.download_bps)
             .map(TokenBucket::new);
         let mut rng = FastRng::new();
         let mut buf = vec![0u8; 32 * 1024];
+        let mut pending_bytes = 0u64;
+        let mut last_flush = Instant::now();
+        let mut was_killed = false;
 
         loop {
             {
                 let st = ctx_dn.state.read().await;
                 if st.killed_ids.contains(&conn_id) {
+                    was_killed = true;
                     break;
                 }
                 if st.frozen_ids.contains(&conn_id) {
@@ -443,9 +452,14 @@ async fn relay_bidirectional(
                 .as_ref()
                 .map(|b| b.recommended_chunk_size().min(buf.len()))
                 .unwrap_or(buf.len());
-            let n = match u_read.read(&mut buf[..max_read]).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
+            let n = match tokio::time::timeout(
+                Duration::from_secs(180),
+                u_read.read(&mut buf[..max_read]),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => n,
             };
 
             if let Some(ref mut bucket) = tb {
@@ -461,16 +475,46 @@ async fn relay_bidirectional(
             if c_write.write_all(&buf[..n]).await.is_err() {
                 break;
             }
+
+            pending_bytes = pending_bytes.saturating_add(n as u64);
+            if pending_bytes >= 65_536 || last_flush.elapsed() >= Duration::from_millis(250) {
+                if let Ok(mut st) = ctx_dn.state.try_write() {
+                    st.add_traffic(conn_id, 0, pending_bytes, upstream_srtt);
+                    pending_bytes = 0;
+                    last_flush = Instant::now();
+                }
+            }
+        }
+        if pending_bytes > 0 {
             ctx_dn
                 .state
                 .write()
                 .await
-                .add_traffic(conn_id, 0, n as u64, upstream_srtt);
+                .add_traffic(conn_id, 0, pending_bytes, upstream_srtt);
         }
         let _ = c_write.shutdown().await;
+        was_killed
     });
 
-    let _ = tokio::join!(up_task, dn_task);
+    tokio::select! {
+        res = &mut up_task => {
+            if res.unwrap_or(false) {
+                dn_task.abort();
+            } else {
+                let _ = tokio::time::timeout(Duration::from_secs(10), &mut dn_task).await;
+                dn_task.abort();
+            }
+        }
+        res = &mut dn_task => {
+            if res.unwrap_or(false) {
+                up_task.abort();
+            } else {
+                let _ = tokio::time::timeout(Duration::from_secs(10), &mut up_task).await;
+                up_task.abort();
+            }
+        }
+    }
+
     ctx.state.write().await.close_connection(conn_id);
     Ok(())
 }
@@ -487,7 +531,7 @@ async fn handle_transparent_client(
     let orig_dst = darwin::pf_natlook_v4(peer, local_addr);
 
     let mut peek_buf = vec![0u8; 4096];
-    let n = tokio::time::timeout(Duration::from_secs(3), client.read(&mut peek_buf))
+    let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut peek_buf))
         .await
         .map_err(|_| "initial read timeout".to_string())?
         .map_err(|e| format!("initial read failed: {e}"))?;
@@ -530,9 +574,9 @@ async fn handle_http_proxy_client(
     peer: SocketAddr,
 ) -> Result<(), String> {
     let mut buf = vec![0u8; 8192];
-    let n = client
-        .read(&mut buf)
+    let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
         .await
+        .map_err(|_| "http proxy read timeout".to_string())?
         .map_err(|e| format!("http proxy read failed: {e}"))?;
     if n == 0 {
         return Ok(());
@@ -555,7 +599,7 @@ async fn handle_http_proxy_client(
             (target.to_string(), 443)
         };
         let _ = client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: NetPulse/1.0\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: NetPulse/1.1\r\n\r\n")
             .await;
         relay_bidirectional(
             ctx,
@@ -579,15 +623,19 @@ async fn handle_socks5_client(
     mut client: TcpStream,
     peer: SocketAddr,
 ) -> Result<(), String> {
+    let io_timeout = Duration::from_secs(5);
     let mut hdr = [0u8; 2];
-    client.read_exact(&mut hdr).await.map_err(|e| e.to_string())?;
+    tokio::time::timeout(io_timeout, client.read_exact(&mut hdr))
+        .await
+        .map_err(|_| "socks5 timeout".to_string())?
+        .map_err(|e| e.to_string())?;
     if hdr[0] != 0x05 {
         return Err("not socks5".to_string());
     }
     let mut methods = vec![0u8; hdr[1] as usize];
-    client
-        .read_exact(&mut methods)
+    tokio::time::timeout(io_timeout, client.read_exact(&mut methods))
         .await
+        .map_err(|_| "socks5 timeout".to_string())?
         .map_err(|e| e.to_string())?;
     client
         .write_all(&[0x05, 0x00])
@@ -595,7 +643,10 @@ async fn handle_socks5_client(
         .map_err(|e| e.to_string())?;
 
     let mut req = [0u8; 4];
-    client.read_exact(&mut req).await.map_err(|e| e.to_string())?;
+    tokio::time::timeout(io_timeout, client.read_exact(&mut req))
+        .await
+        .map_err(|_| "socks5 timeout".to_string())?
+        .map_err(|e| e.to_string())?;
     if req[1] != 0x01 {
         let _ = client
             .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -606,20 +657,32 @@ async fn handle_socks5_client(
     let (host, ip_str) = match req[3] {
         0x01 => {
             let mut a = [0u8; 4];
-            client.read_exact(&mut a).await.map_err(|e| e.to_string())?;
+            tokio::time::timeout(io_timeout, client.read_exact(&mut a))
+                .await
+                .map_err(|_| "socks5 timeout".to_string())?
+                .map_err(|e| e.to_string())?;
             let ip = IpAddr::V4(Ipv4Addr::from(a)).to_string();
             (String::new(), ip)
         }
         0x03 => {
             let mut l = [0u8; 1];
-            client.read_exact(&mut l).await.map_err(|e| e.to_string())?;
+            tokio::time::timeout(io_timeout, client.read_exact(&mut l))
+                .await
+                .map_err(|_| "socks5 timeout".to_string())?
+                .map_err(|e| e.to_string())?;
             let mut d = vec![0u8; l[0] as usize];
-            client.read_exact(&mut d).await.map_err(|e| e.to_string())?;
+            tokio::time::timeout(io_timeout, client.read_exact(&mut d))
+                .await
+                .map_err(|_| "socks5 timeout".to_string())?
+                .map_err(|e| e.to_string())?;
             (String::from_utf8_lossy(&d).to_string(), String::new())
         }
         0x04 => {
             let mut a = [0u8; 16];
-            client.read_exact(&mut a).await.map_err(|e| e.to_string())?;
+            tokio::time::timeout(io_timeout, client.read_exact(&mut a))
+                .await
+                .map_err(|_| "socks5 timeout".to_string())?
+                .map_err(|e| e.to_string())?;
             let ip = IpAddr::V6(Ipv6Addr::from(a)).to_string();
             (String::new(), ip)
         }
@@ -627,9 +690,9 @@ async fn handle_socks5_client(
     };
 
     let mut port_b = [0u8; 2];
-    client
-        .read_exact(&mut port_b)
+    tokio::time::timeout(io_timeout, client.read_exact(&mut port_b))
         .await
+        .map_err(|_| "socks5 timeout".to_string())?
         .map_err(|e| e.to_string())?;
     let port = u16::from_be_bytes(port_b);
 
@@ -663,12 +726,20 @@ struct SpeedReq {
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Result<(String, String), String> {
-    let mut data = Vec::with_capacity(8192);
+    let mut data = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut header_end: Option<usize> = None;
     let mut content_length: usize = 0;
+    let mut sent_continue = false;
 
     loop {
+        if let Some(end) = header_end {
+            let body_len = data.len().saturating_sub(end + 4);
+            if body_len >= content_length {
+                break;
+            }
+        }
+
         let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
             .await
             .map_err(|_| "http read timeout".to_string())?
@@ -677,60 +748,57 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, String), S
             break;
         }
         data.extend_from_slice(&chunk[..n]);
+        if data.len() > 1024 * 1024 {
+            return Err("request too large".to_string());
+        }
 
         if header_end.is_none() {
             if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                let end = pos + 4;
-                header_end = Some(end);
+                header_end = Some(pos);
                 let head_str = String::from_utf8_lossy(&data[..pos]);
-                for line in head_str.lines().skip(1) {
+                let mut expects_continue = false;
+                for line in head_str.lines() {
                     if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            content_length = v.trim().parse::<usize>().unwrap_or(0);
+                        let key = k.trim();
+                        let val = v.trim();
+                        if key.eq_ignore_ascii_case("content-length") {
+                            content_length = val.parse::<usize>().unwrap_or(0);
+                        } else if key.eq_ignore_ascii_case("expect")
+                            && val.to_ascii_lowercase().contains("100-continue")
+                        {
+                            expects_continue = true;
                         }
                     }
                 }
+                if expects_continue && !sent_continue {
+                    sent_continue = true;
+                    let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+                }
             }
         }
-
-        if let Some(end) = header_end {
-            if data.len() >= end + content_length {
-                break;
-            }
-        }
-        if data.len() > 512 * 1024 {
-            break;
-        }
-    }
-
-    if data.is_empty() {
-        return Ok((String::new(), String::new()));
     }
 
     let Some(end) = header_end else {
-        return Ok((String::from_utf8_lossy(&data).to_string(), String::new()));
+        return Err("incomplete http headers".to_string());
     };
-
-    let head = String::from_utf8_lossy(&data[..end.saturating_sub(4)]).to_string();
-    let body_end = if content_length > 0 {
-        (end + content_length).min(data.len())
-    } else {
-        data.len()
-    };
-    let body = String::from_utf8_lossy(&data[end..body_end]).to_string();
+    let head = String::from_utf8_lossy(&data[..end]).to_string();
+    let body_start = end + 4;
+    let body_end = (body_start + content_length).min(data.len());
+    let body = String::from_utf8_lossy(&data[body_start..body_end]).to_string();
     Ok((head, body))
 }
 
 async fn handle_api_client(ctx: Arc<AppContext>, mut stream: TcpStream) -> Result<(), String> {
-    let (head, body) = read_http_request(&mut stream).await?;
-    if head.is_empty() {
-        return Ok(());
-    }
+    let (head, body_owned) = match read_http_request(&mut stream).await {
+        Ok(v) => v,
+        Err(_) => return Ok(()),
+    };
+    let body = body_owned.as_str();
     let first_line = head.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or(raw_path);
+    let path = raw_path.split('?').next().unwrap_or("/");
 
     let (status, content_type, resp_body) = match (method, path) {
         ("OPTIONS", _) => ("204 No Content", "text/plain", String::new()),
@@ -749,104 +817,131 @@ async fn handle_api_client(ctx: Arc<AppContext>, mut stream: TcpStream) -> Resul
                 serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string()),
             )
         }
-        ("POST", "/api/config") => match serde_json::from_str::<NetPulseConfig>(&body) {
+        ("POST", "/api/config") => match serde_json::from_str::<NetPulseConfig>(body) {
             Ok(mut new_cfg) => {
                 new_cfg.sanitize();
-                let old_cfg = ctx.config.read().await.clone();
-                let save_err = new_cfg.save(&ctx.config_path).err();
-                let _ = darwin::keep_awake_set(new_cfg.performance.anti_lockscreen_throttle);
-                *ctx.config.write().await = new_cfg.clone();
-
-                let caps = ctx.caps.read().await.clone();
-                let nat64 = caps.nat64_v6_found && !caps.nat64_v4_found;
-                let mut pf_msg = if new_cfg.safe_standby {
-                    pf::flush_pf_anchor()
-                } else {
-                    pf::apply_pf_anchor(&new_cfg, nat64, false).message
-                };
-                if let Some(se) = save_err {
-                    pf_msg = format!("{pf_msg} (تنبيه حفظ الملف: {se})");
-                }
-
+                if let Err(save_err) =
+                    save_config_blocking(new_cfg.clone(), ctx.config_path.clone()).await
                 {
-                    let mut st = ctx.state.write().await;
-                    st.last_pf_message = pf_msg;
-                    if !new_cfg.safe_standby && new_cfg.deadman_switch_secs > 0 {
-                        st.previous_safe_config = Some(old_cfg);
-                        st.deadman_deadline_unix =
-                            Some(now_unix_secs() + new_cfg.deadman_switch_secs);
-                    } else {
+                    (
+                        "500 Internal Server Error",
+                        "application/json; charset=utf-8",
+                        format!("{{\"ok\":false,\"error\":{:?}}}", save_err),
+                    )
+                } else {
+                    *ctx.config.write().await = new_cfg.clone();
+
+                    let caps = ctx.caps.read().await.clone();
+                    let nat64 = caps.nat64_v6_found && !caps.nat64_v4_found;
+                    let pf_msg = apply_system_config(new_cfg.clone(), nat64).await;
+
+                    {
+                        let mut st = ctx.state.write().await;
+                        st.last_pf_message = pf_msg.clone();
                         st.deadman_deadline_unix = None;
                         st.previous_safe_config = None;
                     }
+
+                    let payload = serde_json::json!({
+                        "ok": true,
+                        "last_pf_message": pf_msg,
+                        "config": new_cfg
+                    });
+                    (
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        payload.to_string(),
+                    )
                 }
-                ("200 OK", "application/json", "{\"ok\":true}".to_string())
             }
-            Err(e) => {
-                ctx.state.write().await.last_pf_message = format!("فشل قراءة الإعدادات: {e}");
-                (
-                    "400 Bad Request",
-                    "application/json",
-                    format!("{{\"ok\":false,\"error\":{:?}}}", e.to_string()),
-                )
-            }
+            Err(e) => (
+                "400 Bad Request",
+                "application/json; charset=utf-8",
+                format!("{{\"ok\":false,\"error\":{:?}}}", e.to_string()),
+            ),
         },
         ("POST", "/api/confirm") => {
             let mut st = ctx.state.write().await;
             st.deadman_deadline_unix = None;
             st.previous_safe_config = None;
             st.last_pf_message = "تم تأكيد الإعدادات وحفظها نهائياً.".to_string();
-            ("200 OK", "application/json", "{\"ok\":true}".to_string())
+            ("200 OK", "application/json; charset=utf-8", "{\"ok\":true}".to_string())
         }
         ("POST", "/api/bypass") => {
-            let secs = serde_json::from_str::<BypassReq>(&body)
+            let secs = serde_json::from_str::<BypassReq>(body)
                 .map(|b| b.seconds)
                 .unwrap_or(60);
             ctx.state.write().await.bypass_until_unix = now_unix_secs() + secs.min(3600);
-            ("200 OK", "application/json", "{\"ok\":true}".to_string())
+            ("200 OK", "application/json; charset=utf-8", "{\"ok\":true}".to_string())
         }
         ("POST", "/api/reset") => {
             let mut def = NetPulseConfig::default();
             def.safe_standby = true;
-            let _ = def.save(&ctx.config_path);
-            *ctx.config.write().await = def;
-            let msg = pf::flush_pf_anchor();
+            let _ = save_config_blocking(def.clone(), ctx.config_path.clone()).await;
+            *ctx.config.write().await = def.clone();
+            let msg = apply_system_config(def, false).await;
             let mut st = ctx.state.write().await;
             st.deadman_deadline_unix = None;
             st.previous_safe_config = None;
             st.bypass_until_unix = 0;
             st.last_pf_message = format!("استعادة الطوارئ: {msg}");
-            ("200 OK", "application/json", "{\"ok\":true}".to_string())
+            ("200 OK", "application/json; charset=utf-8", "{\"ok\":true}".to_string())
         }
-        ("POST", "/api/rule") => match serde_json::from_str::<HostRule>(&body) {
+        ("POST", "/api/rule") => match serde_json::from_str::<HostRule>(body) {
             Ok(rule) => {
                 let key = rule.target.trim().to_ascii_lowercase();
-                let mut cfg = ctx.config.write().await;
-                cfg.rules.insert(key, rule);
-                cfg.sanitize();
-                let _ = cfg.save(&ctx.config_path);
-                ("200 OK", "application/json", "{\"ok\":true}".to_string())
+                let updated_cfg = {
+                    let mut cfg = ctx.config.write().await;
+                    cfg.rules.insert(key, rule);
+                    cfg.sanitize();
+                    cfg.clone()
+                };
+                match save_config_blocking(updated_cfg, ctx.config_path.clone()).await {
+                    Ok(()) => (
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        "{\"ok\":true}".to_string(),
+                    ),
+                    Err(e) => (
+                        "500 Internal Server Error",
+                        "application/json; charset=utf-8",
+                        format!("{{\"ok\":false,\"error\":{:?}}}", e),
+                    ),
+                }
             }
             Err(e) => (
                 "400 Bad Request",
-                "application/json",
+                "application/json; charset=utf-8",
                 format!("{{\"ok\":false,\"error\":{:?}}}", e.to_string()),
             ),
         },
-        ("POST", "/api/rule/delete") => match serde_json::from_str::<DeleteRuleReq>(&body) {
+        ("POST", "/api/rule/delete") => match serde_json::from_str::<DeleteRuleReq>(body) {
             Ok(req) => {
-                let mut cfg = ctx.config.write().await;
-                cfg.rules.remove(&req.target.trim().to_ascii_lowercase());
-                let _ = cfg.save(&ctx.config_path);
-                ("200 OK", "application/json", "{\"ok\":true}".to_string())
+                let updated_cfg = {
+                    let mut cfg = ctx.config.write().await;
+                    cfg.rules.remove(&req.target.trim().to_ascii_lowercase());
+                    cfg.clone()
+                };
+                match save_config_blocking(updated_cfg, ctx.config_path.clone()).await {
+                    Ok(()) => (
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        "{\"ok\":true}".to_string(),
+                    ),
+                    Err(e) => (
+                        "500 Internal Server Error",
+                        "application/json; charset=utf-8",
+                        format!("{{\"ok\":false,\"error\":{:?}}}", e),
+                    ),
+                }
             }
             Err(e) => (
                 "400 Bad Request",
-                "application/json",
+                "application/json; charset=utf-8",
                 format!("{{\"ok\":false,\"error\":{:?}}}", e.to_string()),
             ),
         },
-        ("POST", "/api/conn") => match serde_json::from_str::<ConnActReq>(&body) {
+        ("POST", "/api/conn") => match serde_json::from_str::<ConnActReq>(body) {
             Ok(req) => {
                 let mut st = ctx.state.write().await;
                 if req.action == "kill" {
@@ -864,36 +959,49 @@ async fn handle_api_client(ctx: Arc<AppContext>, mut stream: TcpStream) -> Resul
                         }
                     }
                 }
-                ("200 OK", "application/json", "{\"ok\":true}".to_string())
+                ("200 OK", "application/json; charset=utf-8", "{\"ok\":true}".to_string())
             }
             Err(e) => (
                 "400 Bad Request",
-                "application/json",
+                "application/json; charset=utf-8",
                 format!("{{\"ok\":false,\"error\":{:?}}}", e.to_string()),
             ),
         },
         ("POST", "/api/speedtest") => {
-            let streams = serde_json::from_str::<SpeedReq>(&body)
+            let streams = serde_json::from_str::<SpeedReq>(body)
                 .ok()
                 .and_then(|r| r.streams)
                 .unwrap_or(4);
-            let report = speedtest::run_speed_trigger(streams).await;
-            ctx.state.write().await.last_speedtest = Some(report.clone());
-            (
-                "200 OK",
-                "application/json",
-                serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string()),
+            match tokio::time::timeout(
+                Duration::from_secs(18),
+                speedtest::run_speed_trigger(streams),
             )
+            .await
+            {
+                Ok(report) => {
+                    ctx.state.write().await.last_speedtest = Some(report.clone());
+                    (
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string()),
+                    )
+                }
+                Err(_) => (
+                    "504 Gateway Timeout",
+                    "application/json; charset=utf-8",
+                    "{\"ok\":false,\"error\":\"انتهت مهلة اختبار السرعة\"}".to_string(),
+                ),
+            }
         }
         _ => (
             "404 Not Found",
-            "application/json",
-            "{\"error\":\"not found\"}".to_string(),
+            "application/json; charset=utf-8",
+            "{\"ok\":false,\"error\":\"not found\"}".to_string(),
         ),
     };
 
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n{resp_body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store, no-cache, must-revalidate\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n{resp_body}",
         resp_body.len()
     );
     let _ = stream.write_all(resp.as_bytes()).await;
