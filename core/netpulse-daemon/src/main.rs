@@ -662,20 +662,78 @@ struct SpeedReq {
     streams: Option<usize>,
 }
 
+async fn read_http_request(stream: &mut TcpStream) -> Result<(String, String), String> {
+    let mut data = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: usize = 0;
+
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .map_err(|_| "http read timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+
+        if header_end.is_none() {
+            if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let end = pos + 4;
+                header_end = Some(end);
+                let head_str = String::from_utf8_lossy(&data[..pos]);
+                for line in head_str.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(end) = header_end {
+            if data.len() >= end + content_length {
+                break;
+            }
+        }
+        if data.len() > 512 * 1024 {
+            break;
+        }
+    }
+
+    if data.is_empty() {
+        return Ok((String::new(), String::new()));
+    }
+
+    let Some(end) = header_end else {
+        return Ok((String::from_utf8_lossy(&data).to_string(), String::new()));
+    };
+
+    let head = String::from_utf8_lossy(&data[..end.saturating_sub(4)]).to_string();
+    let body_end = if content_length > 0 {
+        (end + content_length).min(data.len())
+    } else {
+        data.len()
+    };
+    let body = String::from_utf8_lossy(&data[end..body_end]).to_string();
+    Ok((head, body))
+}
+
 async fn handle_api_client(ctx: Arc<AppContext>, mut stream: TcpStream) -> Result<(), String> {
-    let mut buf = vec![0u8; 65_536];
-    let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
-    if n == 0 {
+    let (head, body) = read_http_request(&mut stream).await?;
+    if head.is_empty() {
         return Ok(());
     }
-    let req_str = String::from_utf8_lossy(&buf[..n]);
-    let (head, body) = req_str.split_once("\r\n\r\n").unwrap_or((&req_str, ""));
     let first_line = head.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
-    let path = parts.next().unwrap_or("/");
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
 
     let (status, content_type, resp_body) = match (method, path) {
+        ("OPTIONS", _) => ("204 No Content", "text/plain", String::new()),
         ("GET", "/") | ("GET", "/index.html") => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -691,21 +749,24 @@ async fn handle_api_client(ctx: Arc<AppContext>, mut stream: TcpStream) -> Resul
                 serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string()),
             )
         }
-        ("POST", "/api/config") => match serde_json::from_str::<NetPulseConfig>(body) {
+        ("POST", "/api/config") => match serde_json::from_str::<NetPulseConfig>(&body) {
             Ok(mut new_cfg) => {
                 new_cfg.sanitize();
                 let old_cfg = ctx.config.read().await.clone();
-                let _ = new_cfg.save(&ctx.config_path);
+                let save_err = new_cfg.save(&ctx.config_path).err();
                 let _ = darwin::keep_awake_set(new_cfg.performance.anti_lockscreen_throttle);
                 *ctx.config.write().await = new_cfg.clone();
 
                 let caps = ctx.caps.read().await.clone();
                 let nat64 = caps.nat64_v6_found && !caps.nat64_v4_found;
-                let pf_msg = if new_cfg.safe_standby {
+                let mut pf_msg = if new_cfg.safe_standby {
                     pf::flush_pf_anchor()
                 } else {
                     pf::apply_pf_anchor(&new_cfg, nat64, false).message
                 };
+                if let Some(se) = save_err {
+                    pf_msg = format!("{pf_msg} (تنبيه حفظ الملف: {se})");
+                }
 
                 {
                     let mut st = ctx.state.write().await;
@@ -721,11 +782,14 @@ async fn handle_api_client(ctx: Arc<AppContext>, mut stream: TcpStream) -> Resul
                 }
                 ("200 OK", "application/json", "{\"ok\":true}".to_string())
             }
-            Err(e) => (
-                "400 Bad Request",
-                "application/json",
-                format!("{{\"ok\":false,\"error\":{:?}}}", e.to_string()),
-            ),
+            Err(e) => {
+                ctx.state.write().await.last_pf_message = format!("فشل قراءة الإعدادات: {e}");
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    format!("{{\"ok\":false,\"error\":{:?}}}", e.to_string()),
+                )
+            }
         },
         ("POST", "/api/confirm") => {
             let mut st = ctx.state.write().await;
@@ -735,7 +799,7 @@ async fn handle_api_client(ctx: Arc<AppContext>, mut stream: TcpStream) -> Resul
             ("200 OK", "application/json", "{\"ok\":true}".to_string())
         }
         ("POST", "/api/bypass") => {
-            let secs = serde_json::from_str::<BypassReq>(body)
+            let secs = serde_json::from_str::<BypassReq>(&body)
                 .map(|b| b.seconds)
                 .unwrap_or(60);
             ctx.state.write().await.bypass_until_unix = now_unix_secs() + secs.min(3600);
@@ -754,7 +818,7 @@ async fn handle_api_client(ctx: Arc<AppContext>, mut stream: TcpStream) -> Resul
             st.last_pf_message = format!("استعادة الطوارئ: {msg}");
             ("200 OK", "application/json", "{\"ok\":true}".to_string())
         }
-        ("POST", "/api/rule") => match serde_json::from_str::<HostRule>(body) {
+        ("POST", "/api/rule") => match serde_json::from_str::<HostRule>(&body) {
             Ok(rule) => {
                 let key = rule.target.trim().to_ascii_lowercase();
                 let mut cfg = ctx.config.write().await;
@@ -769,7 +833,7 @@ async fn handle_api_client(ctx: Arc<AppContext>, mut stream: TcpStream) -> Resul
                 format!("{{\"ok\":false,\"error\":{:?}}}", e.to_string()),
             ),
         },
-        ("POST", "/api/rule/delete") => match serde_json::from_str::<DeleteRuleReq>(body) {
+        ("POST", "/api/rule/delete") => match serde_json::from_str::<DeleteRuleReq>(&body) {
             Ok(req) => {
                 let mut cfg = ctx.config.write().await;
                 cfg.rules.remove(&req.target.trim().to_ascii_lowercase());
@@ -782,7 +846,7 @@ async fn handle_api_client(ctx: Arc<AppContext>, mut stream: TcpStream) -> Resul
                 format!("{{\"ok\":false,\"error\":{:?}}}", e.to_string()),
             ),
         },
-        ("POST", "/api/conn") => match serde_json::from_str::<ConnActReq>(body) {
+        ("POST", "/api/conn") => match serde_json::from_str::<ConnActReq>(&body) {
             Ok(req) => {
                 let mut st = ctx.state.write().await;
                 if req.action == "kill" {
@@ -809,7 +873,7 @@ async fn handle_api_client(ctx: Arc<AppContext>, mut stream: TcpStream) -> Resul
             ),
         },
         ("POST", "/api/speedtest") => {
-            let streams = serde_json::from_str::<SpeedReq>(body)
+            let streams = serde_json::from_str::<SpeedReq>(&body)
                 .ok()
                 .and_then(|r| r.streams)
                 .unwrap_or(4);
@@ -829,7 +893,7 @@ async fn handle_api_client(ctx: Arc<AppContext>, mut stream: TcpStream) -> Resul
     };
 
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{resp_body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n{resp_body}",
         resp_body.len()
     );
     let _ = stream.write_all(resp.as_bytes()).await;
