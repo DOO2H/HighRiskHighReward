@@ -28,21 +28,15 @@ struct DashboardTab: View {
     var body: some View {
         NavigationView {
             List {
-                if let snap = client.snapshot {
-                    if snap.deadman.pending {
-                        Section {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("مؤقت الأمان نشط: سيتم التراجع تلقائياً خلال \(snap.deadman.remaining_secs) ثانية")
-                                    .font(.subheadline).bold().foregroundColor(.yellow)
-                                Button("تأكيد الاحتفاظ بالإعدادات الآن") {
-                                    Task { await client.confirmDeadman() }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.green)
-                            }
-                        }
+                if let msg = client.feedbackMessage {
+                    Section {
+                        Text(msg)
+                            .font(.footnote)
+                            .foregroundColor(client.feedbackIsError ? .red : .green)
                     }
+                }
 
+                if let snap = client.snapshot {
                     if !snap.lint_warnings.isEmpty {
                         Section("تحذيرات الفاحص الذكي") {
                             ForEach(snap.lint_warnings) { w in
@@ -61,6 +55,18 @@ struct DashboardTab: View {
                                 .bold()
                                 .foregroundColor(snap.config.safe_standby ? .orange : .green)
                         }
+
+                        Button {
+                            Task { await client.setSafeStandby(!snap.config.safe_standby) }
+                        } label: {
+                            HStack {
+                                Image(systemName: snap.config.safe_standby ? "power.circle.fill" : "pause.circle.fill")
+                                Text(snap.config.safe_standby ? "إيقاف Safe-Standby وتفعيل المحرك الآن" : "تشغيل وضع الاستعداد الآمن (Safe-Standby)")
+                            }
+                            .foregroundColor(snap.config.safe_standby ? .green : .orange)
+                        }
+                        .disabled(client.isSaving)
+
                         HStack { Text("الجهاز والمنفذ"); Spacer(); Text("\(snap.capabilities.hw_machine) • \(snap.capabilities.detected_uplink)").foregroundColor(.secondary) }
                         HStack { Text("الاتصالات النشطة"); Spacer(); Text("\(snap.active_connections)").bold() }
                         HStack { Text("التحميل الكلي"); Spacer(); Text(NetPulseClient.formatBytes(snap.total_bytes_down)).foregroundColor(.cyan) }
@@ -87,6 +93,7 @@ struct DashboardTab: View {
                         Button("استعادة الطوارئ (Emergency Reset)", role: .destructive) {
                             Task { await client.emergencyReset() }
                         }
+                        .disabled(client.isSaving)
                     }
 
                     if let st = snap.last_speedtest {
@@ -123,6 +130,7 @@ struct DashboardTab: View {
             }
             .navigationTitle("NetPulse")
         }
+        .navigationViewStyle(.stack)
     }
 
     private func capRow(_ title: String, ok: Bool) -> some View {
@@ -142,6 +150,22 @@ struct EngineSettingsTab: View {
         NavigationView {
             if let cfgBinding = Binding($client.editableConfig) {
                 Form {
+                    if let msg = client.feedbackMessage {
+                        Section {
+                            Text(msg)
+                                .font(.footnote)
+                                .foregroundColor(client.feedbackIsError ? .red : .green)
+                        }
+                    }
+
+                    if client.hasUnsavedChanges {
+                        Section {
+                            Text("يوجد تعديلات غير محفوظة — اضغط «حفظ وتطبيق» لتثبيتها نهائياً.")
+                                .font(.footnote)
+                                .foregroundColor(.orange)
+                        }
+                    }
+
                     Section("الوضع العام والبروكسي الإجباري") {
                         Toggle("وضع الاستعداد الآمن (Safe-Standby)", isOn: cfgBinding.safe_standby)
                         Toggle("البروكسي الإجباري للعملاء (Strict Proxy)", isOn: cfgBinding.proxy.strict_proxy_enabled)
@@ -160,6 +184,7 @@ struct EngineSettingsTab: View {
                             Text("TCP Fragment").tag("tcp_fragment")
                             Text("Aggressive").tag("aggressive")
                         }
+                        Stepper("موضع التجزئة: \(cfgBinding.antidpi.split_pos.wrappedValue) بايت", value: cfgBinding.antidpi.split_pos, in: 1...64)
                         Toggle("تجزئة ترويسة HTTP Host", isOn: cfgBinding.antidpi.http_host_split)
                     }
 
@@ -180,18 +205,39 @@ struct EngineSettingsTab: View {
                     }
 
                     Section {
-                        Button("حفظ وتطبيق التعديلات (مع مؤقت أمان 15ث)") {
+                        Button {
                             Task { await client.applyConfig() }
+                        } label: {
+                            HStack {
+                                Spacer()
+                                if client.isSaving {
+                                    ProgressView()
+                                    Text("جارٍ الحفظ والتطبيق...")
+                                } else {
+                                    Text("حفظ وتطبيق التعديلات نهائياً")
+                                        .bold()
+                                }
+                                Spacer()
+                            }
+                            .foregroundColor(.green)
                         }
-                        .frame(maxWidth: .infinity)
-                        .foregroundColor(.green)
+                        .disabled(client.isSaving)
                     }
                 }
                 .navigationTitle("المحرك وAnti-DPI")
             } else {
-                Text("جاري تحميل الإعدادات...").navigationTitle("المحرك")
+                VStack(spacing: 12) {
+                    Text(client.statusNote).foregroundColor(.orange).multilineTextAlignment(.center)
+                    Button("إعادة الاتصال") {
+                        Task { await client.fetchStatus(syncEditable: true) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding()
+                .navigationTitle("المحرك")
             }
         }
+        .navigationViewStyle(.stack)
     }
 }
 
@@ -210,6 +256,14 @@ struct RulesTab: View {
     var body: some View {
         NavigationView {
             List {
+                if let msg = client.feedbackMessage {
+                    Section {
+                        Text(msg)
+                            .font(.footnote)
+                            .foregroundColor(client.feedbackIsError ? .red : .green)
+                    }
+                }
+
                 Section("إضافة قاعدة لموقع أو IP") {
                     TextField("النطاق أو IP (مثال: youtube.com)", text: $target)
                         .autocapitalization(.none)
@@ -291,6 +345,7 @@ struct RulesTab: View {
             }
             .navigationTitle("السرعة وJitter")
         }
+        .navigationViewStyle(.stack)
     }
 }
 
@@ -342,5 +397,6 @@ struct ConnectionsTab: View {
             }
             .navigationTitle("الاتصالات الحية")
         }
+        .navigationViewStyle(.stack)
     }
 }
