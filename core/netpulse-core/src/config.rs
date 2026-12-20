@@ -17,12 +17,24 @@ pub enum AntiDpiMode {
     Aggressive,
 }
 
+impl Default for AntiDpiMode {
+    fn default() -> Self {
+        AntiDpiMode::TlsRecordSplit
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum JitterMode {
     Uniform,
     Gaussian,
     Burst,
+}
+
+impl Default for JitterMode {
+    fn default() -> Self {
+        JitterMode::Uniform
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,7 +50,7 @@ pub struct HostRule {
     pub download_jitter_ms: u32,
     #[serde(default)]
     pub upload_jitter_ms: u32,
-    #[serde(default = "default_jitter_mode")]
+    #[serde(default)]
     pub jitter_mode: JitterMode,
     #[serde(default)]
     pub strict_keep_alive: bool,
@@ -50,11 +62,8 @@ pub struct HostRule {
     pub bypass_antidpi: bool,
 }
 
-fn default_jitter_mode() -> JitterMode {
-    JitterMode::Uniform
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProxyConfig {
     pub strict_proxy_enabled: bool,
     pub transparent_port: u16,
@@ -67,7 +76,24 @@ pub struct ProxyConfig {
     pub block_metered_updates: bool,
 }
 
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            strict_proxy_enabled: false,
+            transparent_port: 10800,
+            http_proxy_port: 10808,
+            socks5_port: 10809,
+            hotspot_interface: "bridge100".to_string(),
+            uplink_interface: "auto".to_string(),
+            client_isolation: false,
+            block_quic_udp443: false,
+            block_metered_updates: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AntiDpiConfig {
     pub enabled_iphone: bool,
     pub enabled_clients: bool,
@@ -79,7 +105,23 @@ pub struct AntiDpiConfig {
     pub fake_ttl_value: u8,
 }
 
+impl Default for AntiDpiConfig {
+    fn default() -> Self {
+        Self {
+            enabled_iphone: true,
+            enabled_clients: true,
+            mode: AntiDpiMode::TlsRecordSplit,
+            split_pos: 2,
+            split_delay_ms: 0,
+            http_host_split: true,
+            fake_ttl_enabled: false,
+            fake_ttl_value: 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TtlConfig {
     pub custom_iphone_ttl_enabled: bool,
     pub iphone_ttl: u8,
@@ -89,7 +131,21 @@ pub struct TtlConfig {
     pub split_ttl_first_packet: u8,
 }
 
+impl Default for TtlConfig {
+    fn default() -> Self {
+        Self {
+            custom_iphone_ttl_enabled: false,
+            iphone_ttl: 64,
+            custom_clients_ttl_enabled: true,
+            clients_ttl: 64,
+            split_ttl_enabled: false,
+            split_ttl_first_packet: 65,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Ipv6Config {
     pub iphone_ipv6_enabled: bool,
     pub clients_ipv6_enabled: bool,
@@ -98,7 +154,20 @@ pub struct Ipv6Config {
     pub strip_aaaa_globally: bool,
 }
 
+impl Default for Ipv6Config {
+    fn default() -> Self {
+        Self {
+            iphone_ipv6_enabled: true,
+            clients_ipv6_enabled: true,
+            nat64_safety_guard: true,
+            fast_reject: true,
+            strip_aaaa_globally: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PerformanceConfig {
     pub anti_lockscreen_throttle: bool,
     pub priority_qos: bool,
@@ -111,7 +180,24 @@ pub struct PerformanceConfig {
     pub sndbuf_fast_bytes: i32,
 }
 
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self {
+            anti_lockscreen_throttle: true,
+            priority_qos: true,
+            tcp_nodelay: true,
+            ack_priority: true,
+            keepalive_idle_secs: 15,
+            keepalive_interval_secs: 5,
+            keepalive_count: 5,
+            rcvbuf_fast_bytes: 524_288,
+            sndbuf_fast_bytes: 524_288,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DnsConfig {
     pub enabled: bool,
     pub listen_port: u16,
@@ -121,7 +207,21 @@ pub struct DnsConfig {
     pub block_hardcoded_doh: bool,
 }
 
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen_port: 10553,
+            upstream_primary: "1.1.1.1:53".to_string(),
+            upstream_secondary: "8.8.8.8:53".to_string(),
+            serve_stale: true,
+            block_hardcoded_doh: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiConfig {
     pub api_bind_addr: String,
     pub api_port: u16,
@@ -129,7 +229,19 @@ pub struct UiConfig {
     pub lan_password: String,
 }
 
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            api_bind_addr: "127.0.0.1".to_string(),
+            api_port: 8899,
+            allow_lan_dashboard: false,
+            lan_password: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NetPulseConfig {
     pub safe_standby: bool,
     pub deadman_switch_secs: u64,
@@ -140,78 +252,22 @@ pub struct NetPulseConfig {
     pub performance: PerformanceConfig,
     pub dns: DnsConfig,
     pub ui: UiConfig,
-    #[serde(default)]
     pub rules: HashMap<String, HostRule>,
-    #[serde(default)]
     pub bypass_domains: Vec<String>,
 }
 
 impl Default for NetPulseConfig {
     fn default() -> Self {
         Self {
-            safe_standby: true,
-            deadman_switch_secs: 15,
-            proxy: ProxyConfig {
-                strict_proxy_enabled: false,
-                transparent_port: 10800,
-                http_proxy_port: 10808,
-                socks5_port: 10809,
-                hotspot_interface: "bridge100".to_string(),
-                uplink_interface: "auto".to_string(),
-                client_isolation: false,
-                block_quic_udp443: false,
-                block_metered_updates: false,
-            },
-            antidpi: AntiDpiConfig {
-                enabled_iphone: true,
-                enabled_clients: true,
-                mode: AntiDpiMode::TlsRecordSplit,
-                split_pos: 2,
-                split_delay_ms: 0,
-                http_host_split: true,
-                fake_ttl_enabled: false,
-                fake_ttl_value: 3,
-            },
-            ttl: TtlConfig {
-                custom_iphone_ttl_enabled: false,
-                iphone_ttl: 64,
-                custom_clients_ttl_enabled: true,
-                clients_ttl: 64,
-                split_ttl_enabled: false,
-                split_ttl_first_packet: 65,
-            },
-            ipv6: Ipv6Config {
-                iphone_ipv6_enabled: true,
-                clients_ipv6_enabled: true,
-                nat64_safety_guard: true,
-                fast_reject: true,
-                strip_aaaa_globally: false,
-            },
-            performance: PerformanceConfig {
-                anti_lockscreen_throttle: true,
-                priority_qos: true,
-                tcp_nodelay: true,
-                ack_priority: true,
-                keepalive_idle_secs: 15,
-                keepalive_interval_secs: 5,
-                keepalive_count: 5,
-                rcvbuf_fast_bytes: 524_288,
-                sndbuf_fast_bytes: 524_288,
-            },
-            dns: DnsConfig {
-                enabled: true,
-                listen_port: 10553,
-                upstream_primary: "1.1.1.1:53".to_string(),
-                upstream_secondary: "8.8.8.8:53".to_string(),
-                serve_stale: true,
-                block_hardcoded_doh: false,
-            },
-            ui: UiConfig {
-                api_bind_addr: "127.0.0.1".to_string(),
-                api_port: 8899,
-                allow_lan_dashboard: false,
-                lan_password: String::new(),
-            },
+            safe_standby: false,
+            deadman_switch_secs: 0,
+            proxy: ProxyConfig::default(),
+            antidpi: AntiDpiConfig::default(),
+            ttl: TtlConfig::default(),
+            ipv6: Ipv6Config::default(),
+            performance: PerformanceConfig::default(),
+            dns: DnsConfig::default(),
+            ui: UiConfig::default(),
             rules: HashMap::new(),
             bypass_domains: vec![
                 "push.apple.com".to_string(),
@@ -237,7 +293,10 @@ impl NetPulseConfig {
                     cfg.sanitize();
                     cfg
                 }
-                Err(_) => Self::default(),
+                Err(e) => {
+                    eprintln!("[netpulse-config] parse error ({e}); using default config");
+                    Self::default()
+                }
             },
             Err(_) => Self::default(),
         }
@@ -249,10 +308,16 @@ impl NetPulseConfig {
         }
         let encoded =
             toml::to_string_pretty(self).map_err(|e| format!("toml serialize failed: {e}"))?;
-        fs::write(path, encoded).map_err(|e| format!("write config failed: {e}"))
+        let tmp_path = path.with_extension("toml.tmp");
+        fs::write(&tmp_path, &encoded).map_err(|e| format!("write temp config failed: {e}"))?;
+        fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("rename config failed: {e}")
+        })
     }
 
     pub fn sanitize(&mut self) {
+        self.deadman_switch_secs = 0;
         if self.ttl.iphone_ttl == 0 {
             self.ttl.iphone_ttl = 64;
         }
@@ -261,6 +326,12 @@ impl NetPulseConfig {
         }
         if self.antidpi.split_pos == 0 {
             self.antidpi.split_pos = 1;
+        }
+        if self.antidpi.split_pos > 64 {
+            self.antidpi.split_pos = 64;
+        }
+        if self.antidpi.split_delay_ms > 500 {
+            self.antidpi.split_delay_ms = 500;
         }
         for rule in self.rules.values_mut() {
             if let Some(dl) = rule.download_bps {
@@ -379,6 +450,8 @@ mod tests {
         let parsed: NetPulseConfig = toml::from_str(&s).expect("toml parse");
         assert_eq!(parsed.proxy.transparent_port, 10800);
         assert_eq!(parsed.ttl.clients_ttl, 64);
+        assert!(!parsed.safe_standby);
+        assert_eq!(parsed.deadman_switch_secs, 0);
     }
 
     #[test]
