@@ -28,13 +28,34 @@ export CFLAGS_aarch64_apple_ios="-arch arm64 -isysroot $SDK_PATH -miphoneos-vers
 export CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$CLANG_BIN"
 export CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C link-arg=-arch -C link-arg=arm64 -C link-arg=-isysroot -C link-arg=$SDK_PATH -C link-arg=-framework -C link-arg=CoreFoundation -C link-arg=-framework -C link-arg=Security"
 
-echo "==> Building Rust workspace (netpulse-daemon, netpulse-ctl, netpulse-probe) for aarch64-apple-ios..."
+echo "==> Building Rust workspace for aarch64-apple-ios..."
 (
     cd "$ROOT_DIR/core"
     cargo build --release --target aarch64-apple-ios --workspace
 )
 
-BIN_DIR="$ROOT_DIR/core/target/aarch64-apple-ios/release"
+# Resolve actual Cargo output directory (root target/, core/target/, or CARGO_TARGET_DIR)
+BIN_DIR=""
+if [[ -n "${CARGO_TARGET_DIR:-}" && -f "$CARGO_TARGET_DIR/aarch64-apple-ios/release/netpulse-daemon" ]]; then
+    BIN_DIR="$CARGO_TARGET_DIR/aarch64-apple-ios/release"
+elif [[ -f "$ROOT_DIR/core/target/aarch64-apple-ios/release/netpulse-daemon" ]]; then
+    BIN_DIR="$ROOT_DIR/core/target/aarch64-apple-ios/release"
+elif [[ -f "$ROOT_DIR/target/aarch64-apple-ios/release/netpulse-daemon" ]]; then
+    BIN_DIR="$ROOT_DIR/target/aarch64-apple-ios/release"
+else
+    FOUND_DAEMON="$(find "$ROOT_DIR" -maxdepth 6 -type f -name "netpulse-daemon" -path "*/aarch64-apple-ios/release/*" | head -n 1 || true)"
+    if [[ -n "$FOUND_DAEMON" ]]; then
+        BIN_DIR="$(dirname "$FOUND_DAEMON")"
+    fi
+fi
+
+if [[ -z "$BIN_DIR" || ! -f "$BIN_DIR/netpulse-daemon" ]]; then
+    echo "ERROR: Could not locate compiled netpulse-daemon binary!" >&2
+    find "$ROOT_DIR" -maxdepth 5 -name "netpulse-daemon" >&2 || true
+    exit 1
+fi
+echo "==> Resolved Rust BIN_DIR: $BIN_DIR"
+
 APP_OUT="$STAGE_DIR/app/NetPulse.app"
 rm -rf "$STAGE_DIR" "$DIST_DIR"
 mkdir -p "$APP_OUT" "$DIST_DIR"
@@ -56,6 +77,20 @@ cp "$ROOT_DIR/app/NetPulseApp/Info.plist" "$APP_OUT/Info.plist"
 sign_bin() {
     local target="$1"
     local ent="$2"
+
+    if [[ ! -f "$target" ]]; then
+        echo "ERROR: Binary not found for signing: $target" >&2
+        ls -la "$(dirname "$target")" >&2 2>/dev/null || true
+        exit 1
+    fi
+
+    if [[ ! -f "$ent" ]]; then
+        echo "ERROR: Entitlements plist not found: $ent" >&2
+        find "$ROOT_DIR" -maxdepth 4 -name "*.plist" >&2 || true
+        exit 1
+    fi
+
+    echo "  -> Signing: $target"
     if command -v ldid >/dev/null 2>&1; then
         ldid -S"$ent" "$target"
     else
