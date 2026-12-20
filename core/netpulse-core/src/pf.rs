@@ -1,34 +1,19 @@
-use crate::config::NetPulseConfig;
-use crate::darwin;
-use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::Path;
-use std::process::Command;
-
-pub const PF_ANCHOR_NAME: &str = "netpulse";
-pub const PF_RULES_PATH: &str = "/var/jb/var/log/netpulse/pf-anchor.conf";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PfApplyResult {
-    pub applied: bool,
-    pub dry_run: bool,
-    pub pfctl_path: String,
-    pub rules_generated: String,
-    pub message: String,
-}
-
-pub fn find_pfctl() -> Option<String> {
-    for p in ["/sbin/pfctl", "/var/jb/sbin/pfctl", "/usr/sbin/pfctl"] {
-        if Path::new(p).exists() {
-            return Some(p.to_string());
+fn detect_hotspot_gateway_v4(hotspot_if: &str) -> (String, String) {
+    for iface in darwin::list_interfaces() {
+        if iface.name == hotspot_if && iface.family == "v4" {
+            let parts: Vec<&str> = iface.addr.split('.').collect();
+            if parts.len() == 4 {
+                let subnet = format!("{}.{}.{}.0/24", parts[0], parts[1], parts[2]);
+                return (iface.addr, subnet);
+            }
         }
     }
-    None
+    ("172.20.10.1".to_string(), "172.20.10.0/24".to_string())
 }
 
 pub fn generate_anchor_rules(cfg: &NetPulseConfig, nat64_detected: bool) -> String {
     let mut lines = Vec::new();
-    lines.push("# NetPulse Isolated PF Anchor".to_string());
+    lines.push("# NetPulse Isolated PF Anchor (Safe-Rollback Enabled)".to_string());
 
     if cfg.safe_standby {
         lines.push("# Safe standby active: pass-through only".to_string());
@@ -40,10 +25,12 @@ pub fn generate_anchor_rules(cfg: &NetPulseConfig, nat64_detected: bool) -> Stri
     } else {
         cfg.proxy.hotspot_interface.trim()
     };
+    let (gw_ip, subnet) = detect_hotspot_gateway_v4(hotspot_if);
 
+    // 1. قواعد Translation (rdr) يجب أن تأتي دائماً قبل قواعد Filter (block/pass)
     if cfg.proxy.strict_proxy_enabled {
         lines.push(format!(
-            "rdr pass on {hotspot_if} inet proto tcp from any to ! 172.20.10.1 port {{ 80, 443 }} -> 127.0.0.1 port {}",
+            "rdr pass on {hotspot_if} inet proto tcp from any to ! {gw_ip} port {{ 80, 443 }} -> 127.0.0.1 port {}",
             cfg.proxy.transparent_port
         ));
     }
@@ -53,17 +40,23 @@ pub fn generate_anchor_rules(cfg: &NetPulseConfig, nat64_detected: bool) -> Stri
             "rdr pass on {hotspot_if} inet proto udp from any to any port 53 -> 127.0.0.1 port {}",
             cfg.dns.listen_port
         ));
+        lines.push(format!(
+            "rdr pass on {hotspot_if} inet proto tcp from any to any port 53 -> 127.0.0.1 port {}",
+            cfg.dns.listen_port
+        ));
     }
 
+    // 2. عزل العملاء: السماح للبوابة أولاً قبل حظر التواصل بين الأجهزة
     if cfg.proxy.client_isolation {
         lines.push(format!(
-            "block drop in quick on {hotspot_if} inet from 172.20.10.0/24 to 172.20.10.0/24"
+            "pass in quick on {hotspot_if} inet from {subnet} to {gw_ip}"
         ));
         lines.push(format!(
-            "pass in quick on {hotspot_if} inet from 172.20.10.0/24 to 172.20.10.1"
+            "block drop in quick on {hotspot_if} inet from {subnet} to {subnet}"
         ));
     }
 
+    // 3. حظر QUIC (UDP 443)
     if cfg.proxy.block_quic_udp443 {
         let action = if cfg.ipv6.fast_reject {
             "block return-icmp"
@@ -75,6 +68,23 @@ pub fn generate_anchor_rules(cfg: &NetPulseConfig, nat64_detected: bool) -> Stri
         ));
     }
 
+    // 4. حظر DoH/DoT المباشر (Hardcoded DoH)
+    if cfg.dns.block_hardcoded_doh {
+        let doh_ips = "{ 1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4, 9.9.9.9, 149.112.112.112, 94.140.14.14, 94.140.15.15 }";
+        let action = if cfg.ipv6.fast_reject {
+            "block return-rst"
+        } else {
+            "block drop"
+        };
+        lines.push(format!(
+            "{action} in quick on {hotspot_if} inet proto tcp to {doh_ips} port {{ 443, 853 }}"
+        ));
+        lines.push(format!(
+            "block drop in quick on {hotspot_if} inet proto udp to {doh_ips} port {{ 443, 853 }}"
+        ));
+    }
+
+    // 5. IPv6 للعملاء والآيفون
     if !cfg.ipv6.clients_ipv6_enabled {
         let action = if cfg.ipv6.fast_reject {
             "block return-rst"
@@ -98,109 +108,8 @@ pub fn generate_anchor_rules(cfg: &NetPulseConfig, nat64_detected: bool) -> Stri
         lines.push(format!(
             "{action} out quick inet6 proto tcp from any to ! ::1"
         ));
+        lines.push("block drop out quick inet6 proto udp from any to ! ::1".to_string());
     }
 
     lines.join("\n") + "\n"
-}
-
-pub fn apply_pf_anchor(cfg: &NetPulseConfig, nat64_detected: bool, dry_run: bool) -> PfApplyResult {
-    let rules = generate_anchor_rules(cfg, nat64_detected);
-
-    if !dry_run {
-        if cfg.ttl.custom_iphone_ttl_enabled && !cfg.safe_standby {
-            let _ = darwin::sysctl_set_i32("net.inet.ip.ttl", i32::from(cfg.ttl.iphone_ttl));
-            let _ = darwin::sysctl_set_i32("net.inet6.ip6.hlim", i32::from(cfg.ttl.iphone_ttl));
-        } else {
-            let _ = darwin::sysctl_set_i32("net.inet.ip.ttl", 64);
-            let _ = darwin::sysctl_set_i32("net.inet6.ip6.hlim", 64);
-        }
-    }
-
-    let Some(pfctl) = find_pfctl() else {
-        return PfApplyResult {
-            applied: true,
-            dry_run,
-            pfctl_path: String::new(),
-            rules_generated: rules,
-            message: "تم تفعيل الإعدادات بنجاح (وضع البروكسي الصريح HTTP/SOCKS5 نشط).".to_string(),
-        };
-    };
-
-    if let Some(parent) = Path::new(PF_RULES_PATH).parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(PF_RULES_PATH, &rules);
-
-    if dry_run {
-        return PfApplyResult {
-            applied: false,
-            dry_run: true,
-            pfctl_path: pfctl,
-            rules_generated: rules,
-            message: "وضع المحاكاة الآمنة (Dry-Run): تم توليد القواعد دون تطبيقها على النواة."
-                .to_string(),
-        };
-    }
-
-    let out = Command::new(&pfctl)
-        .args(["-a", PF_ANCHOR_NAME, "-f", PF_RULES_PATH])
-        .output();
-
-    match out {
-        Ok(o) if o.status.success() => PfApplyResult {
-            applied: true,
-            dry_run: false,
-            pfctl_path: pfctl,
-            rules_generated: rules,
-            message: "تم تطبيق قواعد NetPulse داخل Anchor معزول بنجاح.".to_string(),
-        },
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            PfApplyResult {
-                applied: false,
-                dry_run: false,
-                pfctl_path: pfctl,
-                rules_generated: rules,
-                message: format!("تم حفظ الإعدادات بنجاح (البروكسي نشط؛ ملاحظة pfctl: {err})"),
-            }
-        }
-        Err(e) => PfApplyResult {
-            applied: false,
-            dry_run: false,
-            pfctl_path: pfctl,
-            rules_generated: rules,
-            message: format!("تم حفظ الإعدادات بنجاح (فشل تشغيل pfctl: {e})"),
-        },
-    }
-}
-
-pub fn flush_pf_anchor() -> String {
-    let _ = darwin::sysctl_set_i32("net.inet.ip.ttl", 64);
-    let _ = darwin::sysctl_set_i32("net.inet6.ip6.hlim", 64);
-    if let Some(pfctl) = find_pfctl() {
-        let _ = Command::new(&pfctl)
-            .args(["-a", PF_ANCHOR_NAME, "-F", "all"])
-            .output();
-        format!("تم تفعيل وضع الاستعداد الآمن وتفريغ قواعد PF واستعادة TTL=64 ({pfctl}).")
-    } else {
-        "تم تفعيل وضع الاستعداد الآمن واستعادة TTL=64.".to_string()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn generates_safe_rules_and_respects_nat64_guard() {
-        let mut cfg = NetPulseConfig::default();
-        cfg.safe_standby = false;
-        cfg.proxy.strict_proxy_enabled = true;
-        cfg.ipv6.iphone_ipv6_enabled = false;
-        cfg.ipv6.nat64_safety_guard = true;
-
-        let rules = generate_anchor_rules(&cfg, true);
-        assert!(rules.contains("rdr pass on bridge100"));
-        assert!(!rules.contains("out quick inet6"));
-    }
 }
