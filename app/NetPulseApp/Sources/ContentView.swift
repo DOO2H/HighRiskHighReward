@@ -6,350 +6,477 @@ struct ContentView: View {
     var body: some View {
         TabView {
             DashboardTab(client: client)
-                .tabItem { Label("الرئيسية", systemImage: "gauge.with.dots.needle.67percent") }
+                .tabItem {
+                    Label("الرئيسية", systemImage: "waveform.path.ecg")
+                }
 
             EngineSettingsTab(client: client)
-                .tabItem { Label("المحرك وDPI", systemImage: "shield.lefthalf.filled") }
+                .tabItem {
+                    Label("المحرك وDPI", systemImage: "shield.lefthalf.filled")
+                }
 
             RulesTab(client: client)
-                .tabItem { Label("السرعة وJitter", systemImage: "slider.horizontal.3") }
+                .tabItem {
+                    Label("القواعد والسرعة", systemImage: "speedometer")
+                }
 
             ConnectionsTab(client: client)
-                .tabItem { Label("الاتصالات", systemImage: "network") }
+                .tabItem {
+                    Label("الاتصالات الحية", systemImage: "globe")
+                }
         }
         .environment(\.layoutDirection, .rightToLeft)
-        .preferredColorScheme(.dark)
     }
 }
 
-struct DashboardTab: View {
+private struct DashboardTab: View {
     @ObservedObject var client: NetPulseClient
 
     var body: some View {
         NavigationView {
             List {
-                if let msg = client.feedbackMessage {
+                if let dm = client.snapshot?.deadman, dm.pending {
                     Section {
-                        Text(msg)
-                            .font(.footnote)
-                            .foregroundColor(client.feedbackIsError ? .red : .green)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("مؤقت الأمان (Dead-Man's Switch) نشط")
+                                .font(.headline)
+                                .foregroundColor(.orange)
+                            Text("سيتم التراجع التلقائي خلال \(dm.remaining_secs) ثانية ما لم تؤكد.")
+                                .font(.subheadline)
+                            Button("تأكيد الاحتفاظ بالتعديلات") {
+                                Task { await client.confirmDeadman() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+                        }
+                        .padding(.vertical, 4)
                     }
                 }
 
-                if let snap = client.snapshot {
-                    if !snap.lint_warnings.isEmpty {
-                        Section("تحذيرات الفاحص الذكي") {
-                            ForEach(snap.lint_warnings) { w in
-                                Label(w.message, systemImage: "exclamationmark.triangle.fill")
-                                    .foregroundColor(w.severity == "critical" ? .red : .orange)
-                                    .font(.footnote)
-                            }
+                if let warnings = client.snapshot?.lint_warnings, !warnings.isEmpty {
+                    Section("تحذيرات الفحص الذكي (Config Linter)") {
+                        ForEach(warnings) { w in
+                            Label(w.message, systemImage: "exclamationmark.triangle.fill")
+                                .foregroundColor(w.severity == "critical" ? .red : .orange)
+                                .font(.footnote)
                         }
                     }
+                }
 
-                    Section("الحالة الحية") {
+                Section("حالة النظام والنواة") {
+                    HStack {
+                        Text("المحرك المحلي")
+                        Spacer()
+                        Text(client.connected ? "متصل" : "غير متصل")
+                            .foregroundColor(client.connected ? .green : .red)
+                            .bold()
+                    }
+                    if let snap = client.snapshot {
                         HStack {
-                            Text("حالة المحرك")
+                            Text("الوضع الحالي")
                             Spacer()
-                            Text(snap.config.safe_standby ? "Safe-Standby" : "نشط (Active)")
-                                .bold()
+                            Text(snap.config.safe_standby ? "Safe-Standby (آمن)" : "نشط (Active)")
                                 .foregroundColor(snap.config.safe_standby ? .orange : .green)
+                                .bold()
                         }
-
-                        Button {
-                            Task { await client.setSafeStandby(!snap.config.safe_standby) }
-                        } label: {
-                            HStack {
-                                Image(systemName: snap.config.safe_standby ? "power.circle.fill" : "pause.circle.fill")
-                                Text(snap.config.safe_standby ? "إيقاف Safe-Standby وتفعيل المحرك الآن" : "تشغيل وضع الاستعداد الآمن (Safe-Standby)")
-                            }
-                            .foregroundColor(snap.config.safe_standby ? .green : .orange)
+                        HStack {
+                            Text("منفذ الإنترنت (Uplink)")
+                            Spacer()
+                            Text(snap.capabilities.detected_uplink)
+                                .font(.system(.body, design: .monospaced))
                         }
-                        .disabled(client.isSaving)
-
-                        HStack { Text("الجهاز والمنفذ"); Spacer(); Text("\(snap.capabilities.hw_machine) • \(snap.capabilities.detected_uplink)").foregroundColor(.secondary) }
-                        HStack { Text("الاتصالات النشطة"); Spacer(); Text("\(snap.active_connections)").bold() }
-                        HStack { Text("التحميل الكلي"); Spacer(); Text(NetPulseClient.formatBytes(snap.total_bytes_down)).foregroundColor(.cyan) }
-                        HStack { Text("الرفع الكلي"); Spacer(); Text(NetPulseClient.formatBytes(snap.total_bytes_up)).foregroundColor(.mint) }
-                        Text(client.statusNote).font(.caption).foregroundColor(.secondary)
+                        HStack {
+                            Text("اتصالات نشطة")
+                            Spacer()
+                            Text("\(snap.active_connections)")
+                        }
+                        HStack {
+                            Text("التحميل / الرفع الكلي")
+                            Spacer()
+                            Text("\(formatBytes(snap.total_bytes_down)) / \(formatBytes(snap.total_bytes_up))")
+                                .font(.caption)
+                        }
                     }
+                    Text(client.statusNote)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
 
-                    Section("إجراءات سريعة") {
-                        Button {
-                            Task { await client.runSpeedTest() }
-                        } label: {
-                            HStack {
-                                Image(systemName: "bolt.fill")
-                                Text(client.isRunningSpeedTest ? "جارٍ تنشيط الراديو والاختبار..." : "اختبار وتنشيط السرعة (Trigger Speed Test)")
-                            }
+                Section("إجراءات سريعة") {
+                    Button {
+                        Task { await client.runSpeedTest(streams: 4) }
+                    } label: {
+                        HStack {
+                            Image(systemName: "bolt.fill")
+                            Text(client.speedTestBusy ? "جارٍ تنشيط الراديو وقياس السرعة..." : "اختبار وتنشيط السرعة (Trigger Speed Test)")
                         }
-                        .disabled(client.isRunningSpeedTest)
-
-                        Button("تجاوز مؤقت للقواعد (60 ثانية)") {
-                            Task { await client.bypass(seconds: 60) }
-                        }
-                        .foregroundColor(.orange)
-
-                        Button("استعادة الطوارئ (Emergency Reset)", role: .destructive) {
-                            Task { await client.emergencyReset() }
-                        }
-                        .disabled(client.isSaving)
                     }
+                    .disabled(client.speedTestBusy)
 
-                    if let st = snap.last_speedtest {
-                        Section("نتيجة اختبار السرعة الأخير") {
-                            Text("سقف محرك NetPulse المحلي: \(String(format: "%.0f Mbps", st.loopback_engine_mbps))")
-                                .font(.subheadline).bold()
-                            ForEach(st.probes) { p in
-                                HStack {
-                                    Text(p.label).font(.caption)
-                                    Spacer()
-                                    Text(p.ok ? String(format: "%.1f Mbps (%.0fms)", p.throughput_mbps, p.connect_ms) : "فشل")
-                                        .font(.caption).foregroundColor(p.ok ? .green : .red)
+                    Button("تجاوز مؤقت للقواعد لمدة 60 ثانية") {
+                        Task { await client.bypass(seconds: 60) }
+                    }
+                    .foregroundColor(.orange)
+
+                    Button("استعادة الطوارئ الفورية (Reset)") {
+                        Task { await client.emergencyReset() }
+                    }
+                    .foregroundColor(.red)
+                }
+
+                if let st = client.snapshot?.last_speedtest {
+                    Section("آخر نتيجة Trigger Speed Test") {
+                        Text("تنشيط الراديو: \(st.radio_warmup_streams) مسارات (\(Int(st.radio_warmup_ms))ms)")
+                            .font(.caption)
+                        Text("سقف المحرك المحلي: \(String(format: "%.0f Mbps", st.loopback_engine_mbps))")
+                            .font(.caption)
+                            .bold()
+                        ForEach(st.probes) { p in
+                            HStack {
+                                Text(p.label).font(.caption)
+                                Spacer()
+                                if p.ok {
+                                    Text(String(format: "%.2f Mbps (%.0fms)", p.throughput_mbps, p.connect_ms))
+                                        .font(.caption)
+                                        .foregroundColor(.green)
+                                } else {
+                                    Text(p.error ?? "فشل")
+                                        .font(.caption)
+                                        .foregroundColor(.red)
                                 }
                             }
-                            Text(st.throttle_hint_ar).font(.caption).foregroundColor(.cyan)
                         }
-                    }
-
-                    Section("فحص قدرات النواة (XNU Probe)") {
-                        capRow("utun Tunnel", ok: snap.capabilities.utun_ok)
-                        capRow("/dev/pf Firewall", ok: snap.capabilities.pf_dev_ok)
-                        capRow("Raw Socket IP_HDRINCL", ok: snap.capabilities.raw_hdrincl_ok)
-                        capRow("IP_BOUND_IF (v4/v6)", ok: snap.capabilities.bound_if_v4_ok || snap.capabilities.bound_if_v6_ok)
-                        capRow("NAT64 IPv6-Only Detected", ok: snap.capabilities.nat64_v6_found && !snap.capabilities.nat64_v4_found)
-                    }
-                } else {
-                    Section {
-                        Text(client.statusNote).foregroundColor(.orange)
-                        Button("إعادة المحاولة") {
-                            Task { await client.fetchStatus(syncEditable: true) }
-                        }
+                        Text(st.throttle_hint_ar)
+                            .font(.footnote)
+                            .foregroundColor(.blue)
                     }
                 }
             }
             .navigationTitle("NetPulse")
-        }
-        .navigationViewStyle(.stack)
-    }
-
-    private func capRow(_ title: String, ok: Bool) -> some View {
-        HStack {
-            Text(title).font(.footnote)
-            Spacer()
-            Image(systemName: ok ? "checkmark.circle.fill" : "xmark.circle.fill")
-                .foregroundColor(ok ? .green : .secondary)
+            .refreshable {
+                await client.fetchStatus(syncForm: true)
+            }
         }
     }
 }
 
-struct EngineSettingsTab: View {
+private struct EngineSettingsTab: View {
     @ObservedObject var client: NetPulseClient
 
     var body: some View {
         NavigationView {
             if let cfgBinding = Binding($client.editableConfig) {
                 Form {
-                    if let msg = client.feedbackMessage {
-                        Section {
-                            Text(msg)
-                                .font(.footnote)
-                                .foregroundColor(client.feedbackIsError ? .red : .green)
-                        }
-                    }
-
-                    if client.hasUnsavedChanges {
-                        Section {
-                            Text("يوجد تعديلات غير محفوظة — اضغط «حفظ وتطبيق» لتثبيتها نهائياً.")
-                                .font(.footnote)
-                                .foregroundColor(.orange)
-                        }
-                    }
-
-                    Section("الوضع العام والبروكسي الإجباري") {
-                        Toggle("وضع الاستعداد الآمن (Safe-Standby)", isOn: cfgBinding.safe_standby)
-                        Toggle("البروكسي الإجباري للعملاء (Strict Proxy)", isOn: cfgBinding.proxy.strict_proxy_enabled)
-                        Toggle("عزل أجهزة نقطة الاتصال (Client Isolation)", isOn: cfgBinding.proxy.client_isolation)
-                        Toggle("حظر QUIC (UDP 443)", isOn: cfgBinding.proxy.block_quic_udp443)
-                        Toggle("حظر تحديثات النظام والألعاب (Metered)", isOn: cfgBinding.proxy.block_metered_updates)
-                    }
-
-                    Section("تخطي الفحص العميق (Anti-DPI)") {
-                        Toggle("تفعيل Anti-DPI للآيفون", isOn: cfgBinding.antidpi.enabled_iphone)
-                        Toggle("تفعيل Anti-DPI للعملاء", isOn: cfgBinding.antidpi.enabled_clients)
-                        Picker("الأسلوب", selection: cfgBinding.antidpi.mode) {
-                            Text("إيقاف (Off)").tag("off")
-                            Text("TLS Record Split").tag("tls_record_split")
-                            Text("TLS Multi-Split").tag("tls_multi_split")
-                            Text("TCP Fragment").tag("tcp_fragment")
-                            Text("Aggressive").tag("aggressive")
-                        }
-                        Stepper("موضع التجزئة: \(cfgBinding.antidpi.split_pos.wrappedValue) بايت", value: cfgBinding.antidpi.split_pos, in: 1...64)
-                        Toggle("تجزئة ترويسة HTTP Host", isOn: cfgBinding.antidpi.http_host_split)
-                    }
-
-                    Section("TTL و IPv6") {
-                        Toggle("تعديل TTL للآيفون", isOn: cfgBinding.ttl.custom_iphone_ttl_enabled)
-                        Stepper("قيمة TTL الآيفون: \(cfgBinding.ttl.iphone_ttl.wrappedValue)", value: cfgBinding.ttl.iphone_ttl, in: 1...255)
-                        Toggle("تعديل TTL للعملاء (Hotspot)", isOn: cfgBinding.ttl.custom_clients_ttl_enabled)
-                        Stepper("قيمة TTL العملاء: \(cfgBinding.ttl.clients_ttl.wrappedValue)", value: cfgBinding.ttl.clients_ttl, in: 1...255)
-                        Toggle("تفعيل IPv6 للآيفون", isOn: cfgBinding.ipv6.iphone_ipv6_enabled)
-                        Toggle("تفعيل IPv6 للعملاء", isOn: cfgBinding.ipv6.clients_ipv6_enabled)
-                        Toggle("حذف AAAA عالمياً (تفضيل IPv4)", isOn: cfgBinding.ipv6.strip_aaaa_globally)
-                    }
-
-                    Section("الأداء ومنع تباطؤ القفل") {
-                        Toggle("منع تباطؤ قفل الشاشة (Keep-Awake)", isOn: cfgBinding.performance.anti_lockscreen_throttle)
-                        Toggle("أولوية QoS العالية", isOn: cfgBinding.performance.priority_qos)
-                        Toggle("TCP_NODELAY", isOn: cfgBinding.performance.tcp_nodelay)
-                    }
+                    GeneralProxySection(cfg: cfgBinding)
+                    AntiDpiSection(cfg: cfgBinding)
+                    TtlIpv6Section(cfg: cfgBinding)
+                    PerformanceSection(cfg: cfgBinding)
+                    DnsUiSection(cfg: cfgBinding)
+                    BypassDomainsSection(cfg: cfgBinding)
 
                     Section {
-                        Button {
+                        Button("حفظ وتطبيق التعديلات (مع مؤقت أمان)") {
                             Task { await client.applyConfig() }
-                        } label: {
-                            HStack {
-                                Spacer()
-                                if client.isSaving {
-                                    ProgressView()
-                                    Text("جارٍ الحفظ والتطبيق...")
-                                } else {
-                                    Text("حفظ وتطبيق التعديلات نهائياً")
-                                        .bold()
-                                }
-                                Spacer()
-                            }
-                            .foregroundColor(.green)
                         }
-                        .disabled(client.isSaving)
+                        .frame(maxWidth: .infinity)
+                        .buttonStyle(.borderedProminent)
                     }
                 }
                 .navigationTitle("المحرك وAnti-DPI")
             } else {
-                VStack(spacing: 12) {
-                    Text(client.statusNote).foregroundColor(.orange).multilineTextAlignment(.center)
-                    Button("إعادة الاتصال") {
-                        Task { await client.fetchStatus(syncEditable: true) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-                .padding()
-                .navigationTitle("المحرك")
+                ProgressView("جارٍ تحميل الإعدادات...")
+                    .navigationTitle("المحرك وAnti-DPI")
             }
         }
-        .navigationViewStyle(.stack)
     }
 }
 
-struct RulesTab: View {
+private struct GeneralProxySection: View {
+    @Binding var cfg: NetPulseConfig
+
+    var body: some View {
+        Section("الوضع العام والبروكسي الإجباري (Strict Proxy)") {
+            Toggle("وضع الاستعداد الآمن (Safe-Standby)", isOn: $cfg.safe_standby)
+            Stepper("مؤقت الأمان: \(cfg.deadman_switch_secs) ثانية", value: $cfg.deadman_switch_secs, in: 0...120, step: 5)
+            Toggle("تفعيل البروكسي الإجباري (PF Redirect)", isOn: $cfg.proxy.strict_proxy_enabled)
+            Toggle("عزل أجهزة نقطة الاتصال (Client Isolation)", isOn: $cfg.proxy.client_isolation)
+            Toggle("حظر QUIC (UDP 443) لإجبار TCP", isOn: $cfg.proxy.block_quic_udp443)
+            Toggle("حظر التحديثات الخلفية (Metered Mode)", isOn: $cfg.proxy.block_metered_updates)
+
+            HStack {
+                Text("واجهة Hotspot")
+                Spacer()
+                TextField("bridge100", text: $cfg.proxy.hotspot_interface)
+                    .multilineTextAlignment(.trailing)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+            }
+            HStack {
+                Text("واجهة الإنترنت (Uplink)")
+                Spacer()
+                TextField("auto", text: $cfg.proxy.uplink_interface)
+                    .multilineTextAlignment(.trailing)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+            }
+            HStack {
+                Text("المنافذ (HTTP / SOCKS5 / Transparent)")
+                    .font(.caption)
+                Spacer()
+                Text("\(cfg.proxy.http_proxy_port) / \(cfg.proxy.socks5_port) / \(cfg.proxy.transparent_port)")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+}
+
+private struct AntiDpiSection: View {
+    @Binding var cfg: NetPulseConfig
+
+    var body: some View {
+        Section("تخطي الفحص العميق (Anti-DPI)") {
+            Toggle("Anti-DPI للآيفون", isOn: $cfg.antidpi.enabled_iphone)
+            Toggle("Anti-DPI للأجهزة المتصلة", isOn: $cfg.antidpi.enabled_clients)
+            Picker("أسلوب التجزئة", selection: $cfg.antidpi.mode) {
+                Text("إيقاف").tag("off")
+                Text("TLS Record Split").tag("tls_record_split")
+                Text("TLS Multi-Split").tag("tls_multi_split")
+                Text("TCP Fragment").tag("tcp_fragment")
+                Text("Aggressive").tag("aggressive")
+            }
+            Stepper("موضع التجزئة: \(cfg.antidpi.split_pos) Bytes", value: $cfg.antidpi.split_pos, in: 1...64)
+            Stepper("تأخير بين الأجزاء: \(cfg.antidpi.split_delay_ms) ms", value: $cfg.antidpi.split_delay_ms, in: 0...250, step: 5)
+            Toggle("تجزئة ترويسة HTTP Host", isOn: $cfg.antidpi.http_host_split)
+            Toggle("تفعيل Fake TTL لأول جزء (تجريبي)", isOn: $cfg.antidpi.fake_ttl_enabled)
+            if cfg.antidpi.fake_ttl_enabled {
+                Stepper("قيمة Fake TTL: \(cfg.antidpi.fake_ttl_value)", value: $cfg.antidpi.fake_ttl_value, in: 1...64)
+            }
+        }
+    }
+}
+
+private struct TtlIpv6Section: View {
+    @Binding var cfg: NetPulseConfig
+
+    var body: some View {
+        Section("تعديل TTL و IPv6") {
+            Toggle("TTL مخصص للآيفون", isOn: $cfg.ttl.custom_iphone_ttl_enabled)
+            Stepper("قيمة TTL الآيفون: \(cfg.ttl.iphone_ttl)", value: $cfg.ttl.iphone_ttl, in: 1...255)
+            Toggle("TTL مخصص للعملاء (Hotspot)", isOn: $cfg.ttl.custom_clients_ttl_enabled)
+            Stepper("قيمة TTL العملاء: \(cfg.ttl.clients_ttl)", value: $cfg.ttl.clients_ttl, in: 1...255)
+            Toggle("Split-TTL لأول حزمة فقط", isOn: $cfg.ttl.split_ttl_enabled)
+            if cfg.ttl.split_ttl_enabled {
+                Stepper("TTL أول حزمة: \(cfg.ttl.split_ttl_first_packet)", value: $cfg.ttl.split_ttl_first_packet, in: 1...255)
+            }
+
+            Toggle("تفعيل IPv6 للآيفون", isOn: $cfg.ipv6.iphone_ipv6_enabled)
+            Toggle("تفعيل IPv6 للعملاء", isOn: $cfg.ipv6.clients_ipv6_enabled)
+            Toggle("حماية NAT64 Guard التلقائية", isOn: $cfg.ipv6.nat64_safety_guard)
+            Toggle("رفض سريع للحزم المحظورة (Fast Reject)", isOn: $cfg.ipv6.fast_reject)
+            Toggle("حذف سجلات AAAA عالمياً (تفضيل IPv4)", isOn: $cfg.ipv6.strip_aaaa_globally)
+        }
+    }
+}
+
+private struct PerformanceSection: View {
+    @Binding var cfg: NetPulseConfig
+
+    var body: some View {
+        Section("الأداء واستقرار السوكيت") {
+            Toggle("منع تباطؤ قفل الشاشة (Keep-Awake)", isOn: $cfg.performance.anti_lockscreen_throttle)
+            Toggle("أولوية QoS (Interactive)", isOn: $cfg.performance.priority_qos)
+            Toggle("تقليل الكمون (TCP_NODELAY)", isOn: $cfg.performance.tcp_nodelay)
+            Toggle("أولوية حزم ACK (IPTOS_LOWDELAY)", isOn: $cfg.performance.ack_priority)
+            Stepper("Keep-Alive Idle: \(cfg.performance.keepalive_idle_secs)s", value: $cfg.performance.keepalive_idle_secs, in: 5...120, step: 5)
+            Stepper("Keep-Alive Interval: \(cfg.performance.keepalive_interval_secs)s", value: $cfg.performance.keepalive_interval_secs, in: 1...30)
+            Stepper("Keep-Alive Count: \(cfg.performance.keepalive_count)", value: $cfg.performance.keepalive_count, in: 2...15)
+            Stepper("حجم RCVBUF: \(cfg.performance.rcvbuf_fast_bytes / 1024) KB", value: $cfg.performance.rcvbuf_fast_bytes, in: 16384...2097152, step: 16384)
+            Stepper("حجم SNDBUF: \(cfg.performance.sndbuf_fast_bytes / 1024) KB", value: $cfg.performance.sndbuf_fast_bytes, in: 16384...2097152, step: 16384)
+        }
+    }
+}
+
+private struct DnsUiSection: View {
+    @Binding var cfg: NetPulseConfig
+
+    var body: some View {
+        Section("Smart DNS ولوحة الويب") {
+            Toggle("تفعيل Smart DNS المحلي", isOn: $cfg.dns.enabled)
+            Toggle("تقديم السجلات المخزنة مؤقتاً (Serve Stale)", isOn: $cfg.dns.serve_stale)
+            Toggle("حظر DoH/DoT المدمج (Google/Cloudflare/Quad9)", isOn: $cfg.dns.block_hardcoded_doh)
+            HStack {
+                Text("DNS الأساسي")
+                Spacer()
+                TextField("1.1.1.1:53", text: $cfg.dns.upstream_primary)
+                    .multilineTextAlignment(.trailing)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+            }
+            HStack {
+                Text("DNS الاحتياطي")
+                Spacer()
+                TextField("8.8.8.8:53", text: $cfg.dns.upstream_secondary)
+                    .multilineTextAlignment(.trailing)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+            }
+            Toggle("السماح بلوحة الويب عبر الشبكة المحلية (LAN)", isOn: $cfg.ui.allow_lan_dashboard)
+            if cfg.ui.allow_lan_dashboard {
+                HStack {
+                    Text("كلمة مرور LAN")
+                    Spacer()
+                    SecureField("اختياري (موصى به)", text: $cfg.ui.lan_password)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
+        }
+    }
+}
+
+private struct BypassDomainsSection: View {
+    @Binding var cfg: NetPulseConfig
+    @State private var newDomain: String = ""
+
+    var body: some View {
+        Section("النطاقات المستثناة (Bypass Domains)") {
+            HStack {
+                TextField("إضافة نطاق مستثنى (مثل bank.com)", text: $newDomain)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("إضافة") {
+                    let clean = newDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !clean.isEmpty && !cfg.bypass_domains.contains(clean) {
+                        cfg.bypass_domains.append(clean)
+                    }
+                    newDomain = ""
+                }
+            }
+            ForEach(cfg.bypass_domains, id: \.self) { dom in
+                Text(dom)
+                    .font(.system(.footnote, design: .monospaced))
+            }
+            .onDelete { idx in
+                cfg.bypass_domains.remove(atOffsets: idx)
+            }
+        }
+    }
+}
+
+private struct RulesTab: View {
     @ObservedObject var client: NetPulseClient
-    @State private var target = ""
-    @State private var dlBps = ""
-    @State private var ulBps = ""
-    @State private var dlJitter = "0"
-    @State private var ulJitter = "0"
-    @State private var jitterMode = "uniform"
-    @State private var blocked = false
-    @State private var keepAlive = false
-    @State private var stripAaaa = false
+    @State private var target: String = ""
+    @State private var dlBps: String = ""
+    @State private var ulBps: String = ""
+    @State private var pinnedIp: String = ""
+    @State private var djMs: Int = 0
+    @State private var ujMs: Int = 0
+    @State private var jMode: String = "uniform"
+    @State private var blocked: Bool = false
+    @State private var strictKeep: Bool = false
+    @State private var stripAaaa: Bool = false
+    @State private var bypassAntidpi: Bool = false
 
     var body: some View {
         NavigationView {
             List {
-                if let msg = client.feedbackMessage {
-                    Section {
-                        Text(msg)
-                            .font(.footnote)
-                            .foregroundColor(client.feedbackIsError ? .red : .green)
-                    }
-                }
-
-                Section("إضافة قاعدة لموقع أو IP") {
+                Section("إضافة / تعديل قاعدة لموقع أو IP") {
                     TextField("النطاق أو IP (مثال: youtube.com)", text: $target)
-                        .autocapitalization(.none)
-                    TextField("حد التحميل (بايت/ثانية 50..52428800)", text: $dlBps)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("تحديد التحميل B/s (50..52428800)", text: $dlBps)
                         .keyboardType(.numberPad)
-                    TextField("حد الرفع (بايت/ثانية 50..52428800)", text: $ulBps)
+                    TextField("تحديد الرفع B/s (50..52428800)", text: $ulBps)
                         .keyboardType(.numberPad)
-                    HStack {
-                        TextField("Jitter تحميل ms", text: $dlJitter).keyboardType(.numberPad)
-                        TextField("Jitter رفع ms", text: $ulJitter).keyboardType(.numberPad)
-                    }
-                    Picker("توزيع Jitter", selection: $jitterMode) {
+                    TextField("تثبيت IP مباشر (Pinned IP اختياري)", text: $pinnedIp)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Stepper("Jitter التحميل: \(djMs) ms", value: $djMs, in: 0...2000, step: 10)
+                    Stepper("Jitter الرفع: \(ujMs) ms", value: $ujMs, in: 0...2000, step: 10)
+                    Picker("نمط Jitter", selection: $jMode) {
                         Text("Uniform").tag("uniform")
                         Text("Gaussian").tag("gaussian")
                         Text("Burst").tag("burst")
                     }
-                    Toggle("حظر كامل", isOn: $blocked)
-                    Toggle("إبقاء اتصال صارم (Strict Keep-Alive)", isOn: $keepAlive)
+                    Toggle("حظر الموقع كلياً", isOn: $blocked)
+                    Toggle("إبقاء الاتصال الصارم (Strict Keep-Alive)", isOn: $strictKeep)
                     Toggle("حذف AAAA لهذا النطاق", isOn: $stripAaaa)
+                    Toggle("استثناء هذا النطاق من Anti-DPI", isOn: $bypassAntidpi)
 
                     Button("حفظ القاعدة") {
                         let clean = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                         guard !clean.isEmpty else { return }
+                        let cleanPin = pinnedIp.trimmingCharacters(in: .whitespacesAndNewlines)
                         let rule = HostRule(
                             target: clean,
                             blocked: blocked,
-                            download_bps: UInt64(dlBps),
-                            upload_bps: UInt64(ulBps),
-                            download_jitter_ms: UInt32(dlJitter) ?? 0,
-                            upload_jitter_ms: UInt32(ulJitter) ?? 0,
-                            jitter_mode: jitterMode,
-                            strict_keep_alive: keepAlive,
-                            pinned_ip: nil,
+                            download_bps: UInt64(dlBps.trimmingCharacters(in: .whitespacesAndNewlines)),
+                            upload_bps: UInt64(ulBps.trimmingCharacters(in: .whitespacesAndNewlines)),
+                            download_jitter_ms: UInt64(djMs),
+                            upload_jitter_ms: UInt64(ujMs),
+                            jitter_mode: jMode,
+                            strict_keep_alive: strictKeep,
+                            pinned_ip: cleanPin.isEmpty ? nil : cleanPin,
                             strip_aaaa: stripAaaa,
-                            bypass_antidpi: false
+                            bypass_antidpi: bypassAntidpi
                         )
                         Task {
                             await client.saveRule(rule)
                             target = ""
+                            dlBps = ""
+                            ulBps = ""
+                            pinnedIp = ""
+                            djMs = 0
+                            ujMs = 0
+                            blocked = false
+                            strictKeep = false
+                            stripAaaa = false
+                            bypassAntidpi = false
                         }
                     }
-                    .foregroundColor(.green)
+                    .buttonStyle(.borderedProminent)
                 }
 
-                if let rules = client.snapshot?.config.rules, !rules.isEmpty {
-                    Section("القواعد النشطة (\(rules.count))") {
-                        ForEach(Array(rules.values).sorted(by: { $0.target < $1.target })) { r in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(r.target).bold()
-                                    Spacer()
-                                    if r.blocked {
-                                        Text("محظور").font(.caption).foregroundColor(.red)
-                                    }
+                Section("القواعد النشطة") {
+                    if let rules = client.snapshot?.config.rules, !rules.isEmpty {
+                        ForEach(rules.keys.sorted(), id: \.self) { k in
+                            if let r = rules[k] {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(k).font(.system(.headline, design: .monospaced))
+                                    Text(ruleSummary(r)).font(.caption).foregroundColor(.secondary)
                                 }
-                                HStack(spacing: 10) {
-                                    if let d = r.download_bps {
-                                        Text("⬇ \(NetPulseClient.formatBytes(d))/s").font(.caption).foregroundColor(.cyan)
+                                .swipeActions {
+                                    Button("حذف", role: .destructive) {
+                                        Task { await client.deleteRule(target: k) }
                                     }
-                                    if let u = r.upload_bps {
-                                        Text("⬆ \(NetPulseClient.formatBytes(u))/s").font(.caption).foregroundColor(.mint)
-                                    }
-                                    if r.download_jitter_ms > 0 {
-                                        Text("J⬇ \(r.download_jitter_ms)ms").font(.caption).foregroundColor(.orange)
-                                    }
-                                    if r.upload_jitter_ms > 0 {
-                                        Text("J⬆ \(r.upload_jitter_ms)ms").font(.caption).foregroundColor(.yellow)
-                                    }
-                                }
-                            }
-                            .swipeActions {
-                                Button("حذف", role: .destructive) {
-                                    Task { await client.deleteRule(target: r.target) }
                                 }
                             }
                         }
+                    } else {
+                        Text("لا توجد قواعد مخصصة بعد.").foregroundColor(.secondary)
                     }
                 }
             }
-            .navigationTitle("السرعة وJitter")
+            .navigationTitle("القواعد والسرعة")
         }
-        .navigationViewStyle(.stack)
+    }
+
+    private func ruleSummary(_ r: HostRule) -> String {
+        var items: [String] = []
+        if r.blocked { items.append("محظور") }
+        if let d = r.download_bps { items.append("⬇ \(formatBytes(d))/s") }
+        if let u = r.upload_bps { items.append("⬆ \(formatBytes(u))/s") }
+        if r.download_jitter_ms > 0 { items.append("J⬇ \(r.download_jitter_ms)ms") }
+        if r.upload_jitter_ms > 0 { items.append("J⬆ \(r.upload_jitter_ms)ms") }
+        if let p = r.pinned_ip, !p.isEmpty { items.append("IP: \(p)") }
+        if r.strict_keep_alive { items.append("KeepAlive") }
+        if r.strip_aaaa { items.append("No-AAAA") }
+        if r.bypass_antidpi { items.append("No-DPI") }
+        return items.isEmpty ? "قاعدة مراقبة" : items.joined(separator: " • ")
     }
 }
 
-struct ConnectionsTab: View {
+private struct ConnectionsTab: View {
     @ObservedObject var client: NetPulseClient
 
     var body: some View {
@@ -359,44 +486,51 @@ struct ConnectionsTab: View {
                     ForEach(conns) { c in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
-                                Text(c.target_host.isEmpty ? c.target_ip : c.target_host)
-                                    .font(.subheadline).bold()
+                                Text("\(c.target_host.isEmpty ? c.target_ip : c.target_host):\(c.target_port)")
+                                    .font(.system(.subheadline, design: .monospaced))
+                                    .bold()
                                 Spacer()
-                                Text(c.geo.country_ar)
-                                    .font(.caption2)
-                                    .padding(.horizontal, 6).padding(.vertical, 2)
-                                    .background(Color.blue.opacity(0.2))
-                                    .cornerRadius(6)
+                                Text(c.active ? (c.frozen ? "مجمّد" : "نشط") : "مغلق")
+                                    .font(.caption)
+                                    .foregroundColor(c.active ? (c.frozen ? .orange : .green) : .secondary)
                             }
-                            Text("\(c.client_ip) ⟶ \(c.target_ip):\(c.target_port) • \(c.geo.org)")
-                                .font(.caption2).foregroundColor(.secondary)
+                            Text("العميل: \(c.client_ip) • \(c.geo.country_ar) (\(c.geo.org))")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
                             HStack {
-                                Text("⬇ \(NetPulseClient.formatBytes(c.bytes_down))")
-                                Text("⬆ \(NetPulseClient.formatBytes(c.bytes_up))")
-                                if c.srtt_ms > 0 { Text("RTT \(c.srtt_ms)ms") }
+                                Text("⬇ \(formatBytes(c.bytes_down))  ⬆ \(formatBytes(c.bytes_up))  RTT: \(c.srtt_ms)ms")
+                                    .font(.caption2)
                                 Spacer()
                                 if c.active {
                                     Button(c.frozen ? "إلغاء تجميد" : "تجميد") {
                                         Task { await client.connectionAction(id: c.id, action: "freeze") }
                                     }
-                                    .font(.caption).buttonStyle(.bordered)
-                                    Button("قطع") {
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+
+                                    Button("قطع", role: .destructive) {
                                         Task { await client.connectionAction(id: c.id, action: "kill") }
                                     }
-                                    .font(.caption).tint(.red).buttonStyle(.bordered)
-                                } else {
-                                    Text("مغلق").font(.caption2).foregroundColor(.secondary)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
                                 }
                             }
-                            .font(.caption)
                         }
+                        .padding(.vertical, 2)
                     }
                 } else {
-                    Text("لا توجد اتصالات مسجلة بعد.").foregroundColor(.secondary)
+                    Text("لا توجد اتصالات مسجلة حتى الآن.")
+                        .foregroundColor(.secondary)
                 }
             }
-            .navigationTitle("الاتصالات الحية")
+            .navigationTitle("الاتصالات الحية وGeoIP")
         }
-        .navigationViewStyle(.stack)
     }
+}
+
+private func formatBytes(_ bytes: UInt64) -> String {
+    if bytes < 1024 { return "\(bytes) B" }
+    if bytes < 1_048_576 { return String(format: "%.1f KB", Double(bytes) / 1024.0) }
+    if bytes < 1_073_741_824 { return String(format: "%.2f MB", Double(bytes) / 1_048_576.0) }
+    return String(format: "%.2f GB", Double(bytes) / 1_073_741_824.0)
 }
