@@ -1,6 +1,6 @@
 Package: com.netpulse.ios
 Name: NetPulse
-Version: 1.0.0
+Version: 1.1.0
 Architecture: iphoneos-arm64
 Description: High-performance Rootless iOS network core, Strict Hotspot Proxy, Anti-DPI, per-host bandwidth & jitter shaper, Smart DNS, and native Arabic UI.
 Maintainer: NetPulse Team <support@netpulse.local>
