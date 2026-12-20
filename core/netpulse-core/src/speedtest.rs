@@ -4,6 +4,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Duration;
 
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EndpointProbe {
     pub label: String,
@@ -33,21 +41,25 @@ pub async fn run_loopback_benchmark(total_bytes: usize) -> f64 {
     };
 
     let server = tokio::spawn(async move {
-        if let Ok((mut sock, _)) = listener.accept().await {
+        if let Ok(Ok((mut sock, _))) =
+            tokio::time::timeout(Duration::from_secs(3), listener.accept()).await
+        {
             let _ = sock.set_nodelay(true);
             let mut buf = vec![0u8; 64 * 1024];
             let mut got = 0usize;
             while got < total_bytes {
-                match sock.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => got += n,
+                match tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(n)) => got += n,
                 }
             }
         }
     });
 
     let start = Instant::now();
-    if let Ok(mut client) = TcpStream::connect(addr).await {
+    if let Ok(Ok(mut client)) =
+        tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await
+    {
         let _ = client.set_nodelay(true);
         let chunk = vec![0x5Au8; 64 * 1024];
         let mut sent = 0usize;
@@ -62,13 +74,13 @@ pub async fn run_loopback_benchmark(total_bytes: usize) -> f64 {
     }
     let _ = server.await;
     let secs = start.elapsed().as_secs_f64().max(1e-6);
-    (total_bytes as f64 * 8.0) / (secs * 1_000_000.0)
+    finite_or_zero((total_bytes as f64 * 8.0) / (secs * 1_000_000.0))
 }
 
 async fn probe_http_endpoint(label: &str, host: &str, path: &str, max_bytes: usize) -> EndpointProbe {
     let addr = format!("{host}:80");
     let start = Instant::now();
-    let conn = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(&addr)).await;
+    let conn = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr)).await;
     let mut stream = match conn {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
@@ -76,7 +88,7 @@ async fn probe_http_endpoint(label: &str, host: &str, path: &str, max_bytes: usi
                 label: label.to_string(),
                 host: host.to_string(),
                 ok: false,
-                connect_ms: start.elapsed().as_secs_f64() * 1000.0,
+                connect_ms: finite_or_zero(start.elapsed().as_secs_f64() * 1000.0),
                 throughput_mbps: 0.0,
                 bytes_received: 0,
                 error: Some(e.to_string()),
@@ -87,7 +99,7 @@ async fn probe_http_endpoint(label: &str, host: &str, path: &str, max_bytes: usi
                 label: label.to_string(),
                 host: host.to_string(),
                 ok: false,
-                connect_ms: start.elapsed().as_secs_f64() * 1000.0,
+                connect_ms: finite_or_zero(start.elapsed().as_secs_f64() * 1000.0),
                 throughput_mbps: 0.0,
                 bytes_received: 0,
                 error: Some("timeout".to_string()),
@@ -95,12 +107,12 @@ async fn probe_http_endpoint(label: &str, host: &str, path: &str, max_bytes: usi
         }
     };
 
-    let connect_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let connect_ms = finite_or_zero(start.elapsed().as_secs_f64() * 1000.0);
     let _ = stream.set_nodelay(true);
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: NetPulse/1.0\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: NetPulse/1.1\r\nConnection: close\r\n\r\n"
     );
-    if let Err(e) = stream.write_all(req.as_bytes()).await {
+    if let Err(e) = tokio::time::timeout(Duration::from_secs(2), stream.write_all(req.as_bytes())).await {
         return EndpointProbe {
             label: label.to_string(),
             host: host.to_string(),
@@ -115,7 +127,7 @@ async fn probe_http_endpoint(label: &str, host: &str, path: &str, max_bytes: usi
     let dl_start = Instant::now();
     let mut buf = vec![0u8; 32 * 1024];
     let mut total = 0usize;
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(3);
     while total < max_bytes && Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
             Ok(Ok(0)) => break,
@@ -125,7 +137,7 @@ async fn probe_http_endpoint(label: &str, host: &str, path: &str, max_bytes: usi
     }
 
     let dl_secs = dl_start.elapsed().as_secs_f64().max(1e-4);
-    let mbps = (total as f64 * 8.0) / (dl_secs * 1_000_000.0);
+    let mbps = finite_or_zero((total as f64 * 8.0) / (dl_secs * 1_000_000.0));
     EndpointProbe {
         label: label.to_string(),
         host: host.to_string(),
@@ -155,24 +167,24 @@ pub async fn run_speed_trigger(streams: usize) -> SpeedTriggerReport {
     for h in handles {
         let _ = h.await;
     }
-    let radio_warmup_ms = warm_start.elapsed().as_secs_f64() * 1000.0;
+    let radio_warmup_ms = finite_or_zero(warm_start.elapsed().as_secs_f64() * 1000.0);
 
-    let loopback_mbps = run_loopback_benchmark(16 * 1024 * 1024).await;
+    let loopback_mbps = run_loopback_benchmark(8 * 1024 * 1024).await;
 
-    let p_speed = probe_http_endpoint(
-        "Speed Server (Cloudflare)",
-        "speed.cloudflare.com",
-        "/__down?bytes=2097152",
-        2 * 1024 * 1024,
-    )
-    .await;
-    let p_cdn = probe_http_endpoint(
-        "General Web / CDN (Apple)",
-        "captive.apple.com",
-        "/hotspot-detect.html",
-        65_536,
-    )
-    .await;
+    let (p_speed, p_cdn) = tokio::join!(
+        probe_http_endpoint(
+            "Speed Server (Cloudflare)",
+            "speed.cloudflare.com",
+            "/__down?bytes=2097152",
+            2 * 1024 * 1024,
+        ),
+        probe_http_endpoint(
+            "General Web / CDN (Apple)",
+            "captive.apple.com",
+            "/hotspot-detect.html",
+            65_536,
+        )
+    );
 
     let hint = if !p_speed.ok {
         "تعذر الوصول لخادم الاختبار الخارجي؛ تأكد من اتصال الإنترنت.".to_string()
