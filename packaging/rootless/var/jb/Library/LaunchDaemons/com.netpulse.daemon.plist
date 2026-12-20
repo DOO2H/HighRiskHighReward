@@ -18,7 +18,7 @@
         <false/>
     </dict>
     <key>ThrottleInterval</key>
-    <integer>3</integer>
+    <integer>10</integer>
     <key>UserName</key>
     <string>root</string>
     <key>GroupName</key>
