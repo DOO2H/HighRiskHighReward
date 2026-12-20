@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+if [ -x /var/jb/usr/bin/netpulse-ctl ]; then
+    /var/jb/usr/bin/netpulse-ctl --reset 2>/dev/null || true
+fi
+
+if [ -x /var/jb/bin/launchctl ]; then
+    /var/jb/bin/launchctl bootout system /var/jb/Library/LaunchDaemons/com.netpulse.daemon.plist 2>/dev/null || true
+fi
+
+exit 0
