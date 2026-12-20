@@ -57,6 +57,7 @@ pub struct CapabilityReport {
 mod ffi {
     use super::*;
     use std::ffi::{CStr, CString};
+    use std::net::Ipv4Addr;
     use std::os::raw::c_char;
 
     #[repr(C)]
@@ -105,20 +106,60 @@ mod ffi {
         fn np_probe_utun(out: *mut NpUtunProbe) -> i32;
         fn np_probe_pf_dev(err_out: *mut i32) -> i32;
         fn np_probe_raw_hdrincl(err_out: *mut i32) -> i32;
-        fn np_probe_bound_if(ifname: *const c_char, out: *mut NpBoundIfProbe) -> i32;
+        fn np_probe_bound_if(
+            ifname: *const c_char,
+            out: *mut NpBoundIfProbe,
+        ) -> i32;
         fn np_probe_pcblist_n(out: *mut NpBytesProbe) -> i32;
         fn np_probe_libproc(pid_count_out: *mut i32, err_out: *mut i32) -> i32;
         fn np_probe_frameworks(out: *mut NpFrameworksProbe);
         fn np_sysctl_get_i32(name: *const c_char, val_out: *mut i32) -> i32;
-        fn np_sysctl_set_i32(name: *const c_char, val: i32, err_out: *mut i32) -> i32;
-        fn np_sysctl_get_str(name: *const c_char, buf: *mut c_char, buf_len: usize) -> i32;
+        fn np_sysctl_set_i32(
+            name: *const c_char,
+            val: i32,
+            err_out: *mut i32,
+        ) -> i32;
+        fn np_sysctl_get_str(
+            name: *const c_char,
+            buf: *mut c_char,
+            buf_len: usize,
+        ) -> i32;
         fn np_list_interfaces(buf: *mut c_char, buf_len: usize) -> i32;
-        fn np_bind_socket_if(fd: i32, is_v6: i32, ifname: *const c_char, err_out: *mut i32) -> i32;
-        fn np_set_socket_ttl(fd: i32, is_v6: i32, ttl: i32, err_out: *mut i32) -> i32;
-        fn np_set_net_service_type(fd: i32, svc_type: i32, err_out: *mut i32) -> i32;
-        fn np_set_ack_priority(fd: i32, is_v6: i32, enable: i32, err_out: *mut i32) -> i32;
-        fn np_set_socket_buffers(fd: i32, rcvbuf: i32, sndbuf: i32, err_out: *mut i32) -> i32;
-        fn np_set_socket_keepalive(fd: i32, idle: i32, interval: i32, count: i32) -> i32;
+        fn np_bind_socket_if(
+            fd: i32,
+            is_v6: i32,
+            ifname: *const c_char,
+            err_out: *mut i32,
+        ) -> i32;
+        fn np_set_socket_ttl(
+            fd: i32,
+            is_v6: i32,
+            ttl: i32,
+            err_out: *mut i32,
+        ) -> i32;
+        fn np_set_net_service_type(
+            fd: i32,
+            svc_type: i32,
+            err_out: *mut i32,
+        ) -> i32;
+        fn np_set_ack_priority(
+            fd: i32,
+            is_v6: i32,
+            enable: i32,
+            err_out: *mut i32,
+        ) -> i32;
+        fn np_set_socket_buffers(
+            fd: i32,
+            rcvbuf: i32,
+            sndbuf: i32,
+            err_out: *mut i32,
+        ) -> i32;
+        fn np_set_socket_keepalive(
+            fd: i32,
+            idle: i32,
+            interval: i32,
+            count: i32,
+        ) -> i32;
         fn np_get_tcp_metrics(fd: i32, out: *mut NpTcpMetrics) -> i32;
         fn np_keep_awake_set(enable: i32) -> i32;
         fn np_pf_natlook_v4(
@@ -156,8 +197,14 @@ mod ffi {
             return String::new();
         };
         let mut buf = [0u8; 128];
-        if unsafe { np_sysctl_get_str(c.as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len()) } == 1
-        {
+        let ok = unsafe {
+            np_sysctl_get_str(
+                c.as_ptr(),
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len(),
+            )
+        };
+        if ok == 1 {
             unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
                 .to_string_lossy()
                 .to_string()
@@ -168,7 +215,10 @@ mod ffi {
 
     pub fn list_interfaces() -> Vec<InterfaceAddr> {
         let mut buf = vec![0u8; 16384];
-        if unsafe { np_list_interfaces(buf.as_mut_ptr() as *mut c_char, buf.len()) } != 1 {
+        let ok = unsafe {
+            np_list_interfaces(buf.as_mut_ptr() as *mut c_char, buf.len())
+        };
+        if ok != 1 {
             return Vec::new();
         }
         let s = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
@@ -267,23 +317,35 @@ mod ffi {
         }
     }
 
-    pub fn bind_socket_if(fd: i32, is_v6: bool, ifname: &str) -> Result<(), i32> {
+    pub fn bind_socket_if(
+        fd: i32,
+        is_v6: bool,
+        ifname: &str,
+    ) -> Result<(), i32> {
         let c = CString::new(ifname).map_err(|_| 22)?;
         let mut err = 0i32;
-        if unsafe { np_bind_socket_if(fd, if is_v6 { 1 } else { 0 }, c.as_ptr(), &mut err) } == 1 {
-            Ok(())
-        } else {
-            Err(err)
-        }
+        let ok = unsafe {
+            np_bind_socket_if(
+                fd,
+                if is_v6 { 1 } else { 0 },
+                c.as_ptr(),
+                &mut err,
+            )
+        };
+        if ok == 1 { Ok(()) } else { Err(err) }
     }
 
     pub fn set_socket_ttl(fd: i32, is_v6: bool, ttl: u8) -> Result<(), i32> {
         let mut err = 0i32;
-        if unsafe { np_set_socket_ttl(fd, if is_v6 { 1 } else { 0 }, ttl as i32, &mut err) } == 1 {
-            Ok(())
-        } else {
-            Err(err)
-        }
+        let ok = unsafe {
+            np_set_socket_ttl(
+                fd,
+                if is_v6 { 1 } else { 0 },
+                ttl as i32,
+                &mut err,
+            )
+        };
+        if ok == 1 { Ok(()) } else { Err(err) }
     }
 
     pub fn set_net_service_type(fd: i32, svc_type: i32) -> Result<(), i32> {
@@ -295,33 +357,41 @@ mod ffi {
         }
     }
 
-    pub fn set_ack_priority(fd: i32, is_v6: bool, enable: bool) -> Result<(), i32> {
+    pub fn set_ack_priority(
+        fd: i32,
+        is_v6: bool,
+        enable: bool,
+    ) -> Result<(), i32> {
         let mut err = 0i32;
-        if unsafe {
+        let ok = unsafe {
             np_set_ack_priority(
                 fd,
                 if is_v6 { 1 } else { 0 },
                 if enable { 1 } else { 0 },
                 &mut err,
             )
-        } == 1
-        {
-            Ok(())
-        } else {
-            Err(err)
-        }
+        };
+        if ok == 1 { Ok(()) } else { Err(err) }
     }
 
-    pub fn set_socket_buffers(fd: i32, rcvbuf: i32, sndbuf: i32) -> Result<(), i32> {
+    pub fn set_socket_buffers(
+        fd: i32,
+        rcvbuf: i32,
+        sndbuf: i32,
+    ) -> Result<(), i32> {
         let mut err = 0i32;
-        if unsafe { np_set_socket_buffers(fd, rcvbuf, sndbuf, &mut err) } == 1 {
-            Ok(())
-        } else {
-            Err(err)
-        }
+        let ok = unsafe {
+            np_set_socket_buffers(fd, rcvbuf, sndbuf, &mut err)
+        };
+        if ok == 1 { Ok(()) } else { Err(err) }
     }
 
-    pub fn set_socket_keepalive(fd: i32, idle: i32, interval: i32, count: i32) {
+    pub fn set_socket_keepalive(
+        fd: i32,
+        idle: i32,
+        interval: i32,
+        count: i32,
+    ) {
         unsafe {
             np_set_socket_keepalive(fd, idle, interval, count);
         }
@@ -345,7 +415,10 @@ mod ffi {
         unsafe { np_keep_awake_set(if enable { 1 } else { 0 }) == 1 }
     }
 
-    pub fn pf_natlook_v4(src: SocketAddr, dst: SocketAddr) -> Option<SocketAddr> {
+    pub fn pf_natlook_v4(
+        src: SocketAddr,
+        dst: SocketAddr,
+    ) -> Option<SocketAddr> {
         let (IpAddr::V4(s4), IpAddr::V4(d4)) = (src.ip(), dst.ip()) else {
             return None;
         };
@@ -426,29 +499,57 @@ mod ffi {
             interfaces: list_interfaces(),
         }
     }
-    pub fn bind_socket_if(_fd: i32, _is_v6: bool, _ifname: &str) -> Result<(), i32> {
+    pub fn bind_socket_if(
+        _fd: i32,
+        _is_v6: bool,
+        _ifname: &str,
+    ) -> Result<(), i32> {
         Ok(())
     }
-    pub fn set_socket_ttl(_fd: i32, _is_v6: bool, _ttl: u8) -> Result<(), i32> {
+    pub fn set_socket_ttl(
+        _fd: i32,
+        _is_v6: bool,
+        _ttl: u8,
+    ) -> Result<(), i32> {
         Ok(())
     }
-    pub fn set_net_service_type(_fd: i32, _svc_type: i32) -> Result<(), i32> {
+    pub fn set_net_service_type(
+        _fd: i32,
+        _svc_type: i32,
+    ) -> Result<(), i32> {
         Ok(())
     }
-    pub fn set_ack_priority(_fd: i32, _is_v6: bool, _enable: bool) -> Result<(), i32> {
+    pub fn set_ack_priority(
+        _fd: i32,
+        _is_v6: bool,
+        _enable: bool,
+    ) -> Result<(), i32> {
         Ok(())
     }
-    pub fn set_socket_buffers(_fd: i32, _rcvbuf: i32, _sndbuf: i32) -> Result<(), i32> {
+    pub fn set_socket_buffers(
+        _fd: i32,
+        _rcvbuf: i32,
+        _sndbuf: i32,
+    ) -> Result<(), i32> {
         Ok(())
     }
-    pub fn set_socket_keepalive(_fd: i32, _idle: i32, _interval: i32, _count: i32) {}
+    pub fn set_socket_keepalive(
+        _fd: i32,
+        _idle: i32,
+        _interval: i32,
+        _count: i32,
+    ) {
+    }
     pub fn get_tcp_metrics(_fd: i32) -> TcpMetrics {
         TcpMetrics::default()
     }
     pub fn keep_awake_set(_enable: bool) -> bool {
         true
     }
-    pub fn pf_natlook_v4(_src: SocketAddr, _dst: SocketAddr) -> Option<SocketAddr> {
+    pub fn pf_natlook_v4(
+        _src: SocketAddr,
+        _dst: SocketAddr,
+    ) -> Option<SocketAddr> {
         None
     }
 }
@@ -508,7 +609,11 @@ pub fn set_ack_priority(fd: i32, is_v6: bool, enable: bool) -> Result<(), i32> {
     ffi::set_ack_priority(fd, is_v6, enable)
 }
 
-pub fn set_socket_buffers(fd: i32, rcvbuf: i32, sndbuf: i32) -> Result<(), i32> {
+pub fn set_socket_buffers(
+    fd: i32,
+    rcvbuf: i32,
+    sndbuf: i32,
+) -> Result<(), i32> {
     ffi::set_socket_buffers(fd, rcvbuf, sndbuf)
 }
 
