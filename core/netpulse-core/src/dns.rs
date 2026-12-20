@@ -128,7 +128,7 @@ fn build_a_record_response(query: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
     Some(resp)
 }
 
-fn is_hardcoded_doh_domain(qname: &str) -> bool {
+pub fn is_hardcoded_doh_domain(qname: &str) -> bool {
     let h = qname.to_ascii_lowercase();
     const DOH_HOSTS: &[&str] = &[
         "dns.google",
