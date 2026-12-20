@@ -4,7 +4,6 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
-#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdint.h>
@@ -35,6 +34,9 @@
 #ifndef IP_HDRINCL
 #define IP_HDRINCL 2
 #endif
+#ifndef IP_TOS
+#define IP_TOS 3
+#endif
 #ifndef IP_TTL
 #define IP_TTL 4
 #endif
@@ -43,6 +45,9 @@
 #endif
 #ifndef IP_BOUND_IF
 #define IP_BOUND_IF 25
+#endif
+#ifndef IPV6_TCLASS
+#define IPV6_TCLASS 36
 #endif
 #ifndef IPV6_BOUND_IF
 #define IPV6_BOUND_IF 125
@@ -62,18 +67,38 @@
 #ifndef SO_NET_SERVICE_TYPE
 #define SO_NET_SERVICE_TYPE 0x1116
 #endif
-#ifndef NET_SERVICE_TYPE_BE
-#define NET_SERVICE_TYPE_BE 0
-#endif
-#ifndef NET_SERVICE_TYPE_BK
-#define NET_SERVICE_TYPE_BK 1
-#endif
-#ifndef NET_SERVICE_TYPE_VI
-#define NET_SERVICE_TYPE_VI 3
-#endif
-#ifndef NET_SERVICE_TYPE_VO
-#define NET_SERVICE_TYPE_VO 4
-#endif
+
+struct np_utun_probe {
+    int32_t ok;
+    int32_t err;
+    char ifname[32];
+};
+
+struct np_bytes_probe {
+    int32_t ok;
+    int32_t err;
+    uint32_t bytes;
+};
+
+struct np_bound_if_probe {
+    int32_t v4_ok;
+    int32_t v6_ok;
+    int32_t err;
+};
+
+struct np_frameworks_probe {
+    int32_t iokit_ok;
+    int32_t iopm_sym_ok;
+    int32_t ct_ok;
+    int32_t ct_sym_ok;
+};
+
+struct np_tcp_metrics {
+    int32_t ok;
+    uint32_t srtt_ms;
+    uint32_t rttvar_ms;
+    uint32_t tx_retransmit;
+};
 
 struct np_ctl_info {
     uint32_t ctl_id;
@@ -150,14 +175,15 @@ struct np_tcp_conn_info_prefix {
     uint64_t tcpi_rxbytes;
 };
 
-int32_t np_probe_utun(
-    char *ifname_out,
-    size_t ifname_cap,
-    int32_t *err_out
-) {
+int32_t np_probe_utun(struct np_utun_probe *out) {
+    if (out == NULL) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+
     int fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
     if (fd < 0) {
-        *err_out = errno;
+        out->err = errno;
         return 0;
     }
 
@@ -170,7 +196,7 @@ int32_t np_probe_utun(
         "com.apple.net.utun_control"
     );
     if (ioctl(fd, NP_CTLIOCGINFO, &info) < 0) {
-        *err_out = errno;
+        out->err = errno;
         close(fd);
         return 0;
     }
@@ -184,83 +210,92 @@ int32_t np_probe_utun(
     sc.sc_unit = 0;
 
     if (connect(fd, (struct sockaddr *)&sc, sizeof(sc)) < 0) {
-        *err_out = errno;
+        out->err = errno;
         close(fd);
         return 0;
     }
 
-    socklen_t optlen = (socklen_t)ifname_cap;
-    if (ifname_out != NULL && ifname_cap > 0) {
-        memset(ifname_out, 0, ifname_cap);
-        if (getsockopt(
-                fd,
-                SYSPROTO_CONTROL,
-                UTUN_OPT_IFNAME,
-                ifname_out,
-                &optlen
-            ) < 0) {
-            snprintf(ifname_out, ifname_cap, "utun?");
-        }
+    socklen_t optlen = (socklen_t)sizeof(out->ifname);
+    if (getsockopt(
+            fd,
+            SYSPROTO_CONTROL,
+            UTUN_OPT_IFNAME,
+            out->ifname,
+            &optlen
+        ) < 0) {
+        snprintf(out->ifname, sizeof(out->ifname), "utun?");
     }
+    out->ifname[sizeof(out->ifname) - 1] = '\0';
 
     close(fd);
-    *err_out = 0;
+    out->ok = 1;
+    out->err = 0;
     return 1;
 }
 
 int32_t np_probe_pf_dev(int32_t *err_out) {
     int fd = open("/dev/pf", O_RDONLY);
     if (fd < 0) {
-        *err_out = errno;
+        if (err_out != NULL) {
+            *err_out = errno;
+        }
         return 0;
     }
     close(fd);
-    *err_out = 0;
+    if (err_out != NULL) {
+        *err_out = 0;
+    }
     return 1;
 }
 
 int32_t np_probe_raw_hdrincl(int32_t *err_out) {
     int fd = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
     if (fd < 0) {
-        *err_out = errno;
+        if (err_out != NULL) {
+            *err_out = errno;
+        }
         return 0;
     }
     int one = 1;
     if (setsockopt(fd, IPPROTO_IP, IP_HDRINCL, &one, sizeof(one)) < 0) {
-        *err_out = errno;
+        if (err_out != NULL) {
+            *err_out = errno;
+        }
         close(fd);
         return 0;
     }
     close(fd);
-    *err_out = 0;
+    if (err_out != NULL) {
+        *err_out = 0;
+    }
     return 1;
 }
 
 int32_t np_probe_bound_if(
     const char *ifname,
-    int32_t *v4_ok,
-    int32_t *v6_ok,
-    int32_t *err_out
+    struct np_bound_if_probe *out
 ) {
-    *v4_ok = 0;
-    *v6_ok = 0;
-    *err_out = 0;
-    if (ifname == NULL) {
-        *err_out = EINVAL;
+    if (out == NULL) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+
+    if (ifname == NULL || ifname[0] == '\0') {
+        out->err = EINVAL;
         return 0;
     }
     unsigned int idx = if_nametoindex(ifname);
     if (idx == 0) {
-        *err_out = ENXIO;
+        out->err = ENXIO;
         return 0;
     }
 
     int fd4 = socket(AF_INET, SOCK_STREAM, 0);
     if (fd4 >= 0) {
         if (setsockopt(fd4, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof(idx)) == 0) {
-            *v4_ok = 1;
+            out->v4_ok = 1;
         } else {
-            *err_out = errno;
+            out->err = errno;
         }
         close(fd4);
     }
@@ -274,73 +309,79 @@ int32_t np_probe_bound_if(
                 &idx,
                 sizeof(idx)
             ) == 0) {
-            *v6_ok = 1;
-        } else if (*err_out == 0) {
-            *err_out = errno;
+            out->v6_ok = 1;
+        } else if (out->err == 0) {
+            out->err = errno;
         }
         close(fd6);
     }
-    return (*v4_ok || *v6_ok) ? 1 : 0;
+
+    return (out->v4_ok || out->v6_ok) ? 1 : 0;
 }
 
-int32_t np_probe_pcblist(uint64_t *bytes_out, int32_t *err_out) {
-    size_t len = 0;
-    if (sysctlbyname("net.inet.tcp.pcblist_n", NULL, &len, NULL, 0) < 0) {
-        *err_out = errno;
-        *bytes_out = 0;
+int32_t np_probe_pcblist_n(struct np_bytes_probe *out) {
+    if (out == NULL) {
         return 0;
     }
-    *bytes_out = (uint64_t)len;
-    *err_out = 0;
+    memset(out, 0, sizeof(*out));
+
+    size_t len = 0;
+    if (sysctlbyname("net.inet.tcp.pcblist_n", NULL, &len, NULL, 0) < 0) {
+        out->err = errno;
+        return 0;
+    }
+    out->ok = 1;
+    out->err = 0;
+    out->bytes = (len > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)len;
     return 1;
 }
 
-int32_t np_probe_libproc(int32_t *pid_count_out, int32_t *self_path_ok) {
+int32_t np_probe_libproc(int32_t *pid_count_out, int32_t *err_out) {
     typedef int (*fn_proc_listallpids)(void *buffer, int buffersize);
-    typedef int (*fn_proc_pidpath)(int pid, void *buffer, uint32_t buffersize);
 
-    *pid_count_out = 0;
-    *self_path_ok = 0;
+    if (pid_count_out != NULL) {
+        *pid_count_out = 0;
+    }
+    if (err_out != NULL) {
+        *err_out = 0;
+    }
 
     fn_proc_listallpids list_fn =
         (fn_proc_listallpids)dlsym(RTLD_DEFAULT, "proc_listallpids");
-    fn_proc_pidpath path_fn =
-        (fn_proc_pidpath)dlsym(RTLD_DEFAULT, "proc_pidpath");
+    if (list_fn == NULL) {
+        if (err_out != NULL) {
+            *err_out = ENOSYS;
+        }
+        return 0;
+    }
 
-    if (list_fn != NULL) {
-        int n = list_fn(NULL, 0);
-        if (n > 0) {
-            *pid_count_out = n;
+    int n = list_fn(NULL, 0);
+    if (n <= 0) {
+        if (err_out != NULL) {
+            *err_out = (errno != 0) ? errno : EPERM;
         }
+        return 0;
     }
-    if (path_fn != NULL) {
-        char pathbuf[1024];
-        memset(pathbuf, 0, sizeof(pathbuf));
-        if (path_fn(getpid(), pathbuf, (uint32_t)sizeof(pathbuf)) > 0) {
-            *self_path_ok = 1;
-        }
+
+    if (pid_count_out != NULL) {
+        *pid_count_out = n;
     }
-    return (*pid_count_out > 0 && *self_path_ok) ? 1 : 0;
+    return 1;
 }
 
-int32_t np_probe_frameworks(
-    int32_t *iokit_ok,
-    int32_t *iopm_sym_ok,
-    int32_t *ct_ok,
-    int32_t *ct_sym_ok
-) {
-    *iokit_ok = 0;
-    *iopm_sym_ok = 0;
-    *ct_ok = 0;
-    *ct_sym_ok = 0;
+void np_probe_frameworks(struct np_frameworks_probe *out) {
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
 
     const char *iokit_path =
         "/System/Library/Frameworks/IOKit.framework/IOKit";
     void *iokit = dlopen(iokit_path, RTLD_LAZY);
     if (iokit != NULL) {
-        *iokit_ok = 1;
+        out->iokit_ok = 1;
         if (dlsym(iokit, "IOPMAssertionCreateWithName") != NULL) {
-            *iopm_sym_ok = 1;
+            out->iopm_sym_ok = 1;
         }
         dlclose(iokit);
     }
@@ -349,311 +390,25 @@ int32_t np_probe_frameworks(
         "/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony";
     void *ct = dlopen(ct_path, RTLD_LAZY);
     if (ct != NULL) {
-        *ct_ok = 1;
+        out->ct_ok = 1;
         if (dlsym(ct, "_CTServerConnectionCreateOnTargetQueue") != NULL ||
             dlsym(ct, "_CTServerConnectionCreate") != NULL) {
-            *ct_sym_ok = 1;
+            out->ct_sym_ok = 1;
         }
         dlclose(ct);
     }
-    return 1;
 }
 
-int32_t np_probe_nat64(
-    char *v6_addr_out,
-    size_t cap,
-    int32_t *v4_found,
-    int32_t *v6_found
-) {
-    *v4_found = 0;
-    *v6_found = 0;
-    if (v6_addr_out != NULL && cap > 0) {
-        v6_addr_out[0] = '\0';
-    }
-
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-
-    struct addrinfo *res = NULL;
-    if (getaddrinfo("ipv4only.arpa", NULL, &hints, &res) != 0 || res == NULL) {
+int32_t np_sysctl_get_i32(const char *name, int32_t *val_out) {
+    if (name == NULL || val_out == NULL) {
         return 0;
     }
-
-    for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
-        if (p->ai_family == AF_INET) {
-            *v4_found = 1;
-        } else if (p->ai_family == AF_INET6) {
-            *v6_found = 1;
-            if (v6_addr_out != NULL && cap > 0 && v6_addr_out[0] == '\0') {
-                struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)p->ai_addr;
-                inet_ntop(
-                    AF_INET6,
-                    &sin6->sin6_addr,
-                    v6_addr_out,
-                    (socklen_t)cap
-                );
-            }
-        }
-    }
-    freeaddrinfo(res);
-    return 1;
-}
-
-int32_t np_set_socket_ttl(
-    int32_t fd,
-    int32_t is_v6,
-    int32_t ttl,
-    int32_t *err_out
-) {
-    int opt = (int)ttl;
-    int rc;
-    if (is_v6) {
-        rc = setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &opt, sizeof(opt));
-    } else {
-        rc = setsockopt(fd, IPPROTO_IP, IP_TTL, &opt, sizeof(opt));
-    }
-    if (rc < 0) {
-        *err_out = errno;
-        return 0;
-    }
-    *err_out = 0;
-    return 1;
-}
-
-int32_t np_bind_socket_if(
-    int32_t fd,
-    int32_t is_v6,
-    const char *ifname,
-    int32_t *err_out
-) {
-    if (ifname == NULL || ifname[0] == '\0') {
-        *err_out = EINVAL;
-        return 0;
-    }
-    unsigned int idx = if_nametoindex(ifname);
-    if (idx == 0) {
-        *err_out = ENXIO;
-        return 0;
-    }
-    int rc;
-    if (is_v6) {
-        rc = setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &idx, sizeof(idx));
-    } else {
-        rc = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof(idx));
-    }
-    if (rc < 0) {
-        *err_out = errno;
-        return 0;
-    }
-    *err_out = 0;
-    return 1;
-}
-
-int32_t np_set_socket_buffers(
-    int32_t fd,
-    int32_t rcvbuf,
-    int32_t sndbuf,
-    int32_t *err_out
-) {
-    *err_out = 0;
-    if (rcvbuf > 0) {
-        int val = (int)rcvbuf;
-        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &val, sizeof(val)) < 0) {
-            *err_out = errno;
-            return 0;
-        }
-    }
-    if (sndbuf > 0) {
-        int val = (int)sndbuf;
-        if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &val, sizeof(val)) < 0) {
-            *err_out = errno;
-            return 0;
-        }
-    }
-    return 1;
-}
-
-int32_t np_set_socket_keepalive(
-    int32_t fd,
-    int32_t idle_secs,
-    int32_t intvl_secs,
-    int32_t cnt,
-    int32_t *err_out
-) {
-    int one = 1;
-    if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) < 0) {
-        *err_out = errno;
-        return 0;
-    }
-    if (idle_secs > 0) {
-        int v = (int)idle_secs;
-        (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &v, sizeof(v));
-    }
-    if (intvl_secs > 0) {
-        int v = (int)intvl_secs;
-        (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &v, sizeof(v));
-    }
-    if (cnt > 0) {
-        int v = (int)cnt;
-        (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &v, sizeof(v));
-    }
-    *err_out = 0;
-    return 1;
-}
-
-int32_t np_set_net_service_type(
-    int32_t fd,
-    int32_t service_class,
-    int32_t *err_out
-) {
-    int val = NET_SERVICE_TYPE_BE;
-    if (service_class == 1) {
-        val = NET_SERVICE_TYPE_BK;
-    } else if (service_class == 3) {
-        val = NET_SERVICE_TYPE_VI;
-    } else if (service_class == 4) {
-        val = NET_SERVICE_TYPE_VO;
-    }
-    if (setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &val, sizeof(val)) < 0) {
-        *err_out = errno;
-        return 0;
-    }
-    *err_out = 0;
-    return 1;
-}
-
-int32_t np_get_tcp_metrics(
-    int32_t fd,
-    uint32_t *srtt_ms_out,
-    uint32_t *cwnd_out,
-    uint64_t *retrans_bytes_out,
-    uint32_t *raw_len_out,
-    int32_t *err_out
-) {
-    uint8_t buf[512];
-    socklen_t len = (socklen_t)sizeof(buf);
-    memset(buf, 0, sizeof(buf));
-    if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, buf, &len) < 0) {
-        *err_out = errno;
-        *raw_len_out = 0;
-        return 0;
-    }
-    *raw_len_out = (uint32_t)len;
-    if ((size_t)len >= sizeof(struct np_tcp_conn_info_prefix)) {
-        struct np_tcp_conn_info_prefix info;
-        memcpy(&info, buf, sizeof(info));
-        *srtt_ms_out = info.tcpi_srtt;
-        *cwnd_out = info.tcpi_snd_cwnd;
-        *retrans_bytes_out = info.tcpi_txretransmitbytes;
-    } else {
-        *srtt_ms_out = 0;
-        *cwnd_out = 0;
-        *retrans_bytes_out = 0;
-    }
-    *err_out = 0;
-    return 1;
-}
-
-int32_t np_pf_natlook_v4(
-    const char *src_ip,
-    uint16_t src_port,
-    const char *dst_ip,
-    uint16_t dst_port,
-    char *orig_ip_out,
-    size_t orig_ip_cap,
-    uint16_t *orig_port_out,
-    int32_t *err_out
-) {
-    if (src_ip == NULL || dst_ip == NULL || orig_ip_out == NULL ||
-        orig_ip_cap == 0 || orig_port_out == NULL) {
-        *err_out = EINVAL;
-        return 0;
-    }
-
-    int fd = open("/dev/pf", O_RDWR);
-    if (fd < 0) {
-        fd = open("/dev/pf", O_RDONLY);
-    }
-    if (fd < 0) {
-        *err_out = errno;
-        return 0;
-    }
-
-    const uint8_t dirs[3] = { NP_PF_OUT, NP_PF_IN, NP_PF_INOUT };
-    struct np_pfioc_natlook nl;
-    int found = 0;
-    int last_err = 0;
-
-    for (size_t i = 0; i < 3; i++) {
-        memset(&nl, 0, sizeof(nl));
-        nl.af = AF_INET;
-        nl.proto = IPPROTO_TCP;
-        nl.direction = dirs[i];
-
-        if (inet_pton(AF_INET, src_ip, &nl.saddr.pfa.v4) != 1 ||
-            inet_pton(AF_INET, dst_ip, &nl.daddr.pfa.v4) != 1) {
-            *err_out = EINVAL;
-            close(fd);
-            return 0;
-        }
-        nl.sxport.port = htons(src_port);
-        nl.dxport.port = htons(dst_port);
-
-        if (ioctl(fd, NP_DIOCNATLOOK, &nl) == 0) {
-            found = 1;
-            break;
-        }
-        last_err = errno;
-    }
-    close(fd);
-
-    if (!found) {
-        *err_out = last_err;
-        return 0;
-    }
-
-    if (inet_ntop(
-            AF_INET,
-            &nl.rdaddr.pfa.v4,
-            orig_ip_out,
-            (socklen_t)orig_ip_cap
-        ) == NULL) {
-        *err_out = errno;
-        return 0;
-    }
-    *orig_port_out = ntohs(nl.rdxport.port);
-    *err_out = 0;
-    return 1;
-}
-
-int32_t np_sysctl_str(const char *name, char *out, size_t cap) {
-    if (name == NULL || out == NULL || cap == 0) {
-        return 0;
-    }
-    size_t len = cap - 1;
-    memset(out, 0, cap);
-    if (sysctlbyname(name, out, &len, NULL, 0) < 0) {
-        return 0;
-    }
-    out[cap - 1] = '\0';
-    return 1;
-}
-
-int32_t np_sysctl_get_i32(
-    const char *name,
-    int32_t *val_out,
-    int32_t *err_out
-) {
     int32_t v = 0;
     size_t len = sizeof(v);
     if (sysctlbyname(name, &v, &len, NULL, 0) < 0) {
-        *err_out = errno;
         return 0;
     }
     *val_out = v;
-    *err_out = 0;
     return 1;
 }
 
@@ -662,19 +417,42 @@ int32_t np_sysctl_set_i32(
     int32_t val,
     int32_t *err_out
 ) {
-    if (sysctlbyname(name, NULL, NULL, &val, sizeof(val)) < 0) {
-        *err_out = errno;
+    if (name == NULL) {
+        if (err_out != NULL) {
+            *err_out = EINVAL;
+        }
         return 0;
     }
-    *err_out = 0;
+    if (sysctlbyname(name, NULL, NULL, &val, sizeof(val)) < 0) {
+        if (err_out != NULL) {
+            *err_out = errno;
+        }
+        return 0;
+    }
+    if (err_out != NULL) {
+        *err_out = 0;
+    }
     return 1;
 }
 
-int32_t np_list_interfaces(char *out_buf, size_t cap) {
-    if (out_buf == NULL || cap == 0) {
+int32_t np_sysctl_get_str(const char *name, char *buf, size_t buf_len) {
+    if (name == NULL || buf == NULL || buf_len == 0) {
         return 0;
     }
-    out_buf[0] = '\0';
+    size_t len = buf_len - 1;
+    memset(buf, 0, buf_len);
+    if (sysctlbyname(name, buf, &len, NULL, 0) < 0) {
+        return 0;
+    }
+    buf[buf_len - 1] = '\0';
+    return 1;
+}
+
+int32_t np_list_interfaces(char *buf, size_t buf_len) {
+    if (buf == NULL || buf_len == 0) {
+        return 0;
+    }
+    buf[0] = '\0';
 
     struct ifaddrs *ifap = NULL;
     if (getifaddrs(&ifap) != 0 || ifap == NULL) {
@@ -715,16 +493,15 @@ int32_t np_list_interfaces(char *out_buf, size_t cap) {
             }
         }
 
-        size_t rem = cap - used;
+        size_t rem = buf_len - used;
         if (rem <= 1) {
             break;
         }
         int n = snprintf(
-            out_buf + used,
+            buf + used,
             rem,
-            "%s|%x|%s|%s\n",
+            "%s|%s|%s\n",
             ifa->ifa_name,
-            ifa->ifa_flags,
             (fam == AF_INET) ? "v4" : "v6",
             addr_str
         );
@@ -736,6 +513,190 @@ int32_t np_list_interfaces(char *out_buf, size_t cap) {
 
     freeifaddrs(ifap);
     return 1;
+}
+
+int32_t np_bind_socket_if(
+    int32_t fd,
+    int32_t is_v6,
+    const char *ifname,
+    int32_t *err_out
+) {
+    if (ifname == NULL || ifname[0] == '\0') {
+        if (err_out != NULL) {
+            *err_out = EINVAL;
+        }
+        return 0;
+    }
+    unsigned int idx = if_nametoindex(ifname);
+    if (idx == 0) {
+        if (err_out != NULL) {
+            *err_out = ENXIO;
+        }
+        return 0;
+    }
+    int rc;
+    if (is_v6) {
+        rc = setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &idx, sizeof(idx));
+    } else {
+        rc = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof(idx));
+    }
+    if (rc < 0) {
+        if (err_out != NULL) {
+            *err_out = errno;
+        }
+        return 0;
+    }
+    if (err_out != NULL) {
+        *err_out = 0;
+    }
+    return 1;
+}
+
+int32_t np_set_socket_ttl(
+    int32_t fd,
+    int32_t is_v6,
+    int32_t ttl,
+    int32_t *err_out
+) {
+    int opt = (int)ttl;
+    int rc;
+    if (is_v6) {
+        rc = setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &opt, sizeof(opt));
+    } else {
+        rc = setsockopt(fd, IPPROTO_IP, IP_TTL, &opt, sizeof(opt));
+    }
+    if (rc < 0) {
+        if (err_out != NULL) {
+            *err_out = errno;
+        }
+        return 0;
+    }
+    if (err_out != NULL) {
+        *err_out = 0;
+    }
+    return 1;
+}
+
+int32_t np_set_net_service_type(
+    int32_t fd,
+    int32_t svc_type,
+    int32_t *err_out
+) {
+    int val = (int)svc_type;
+    if (setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &val, sizeof(val)) < 0) {
+        if (err_out != NULL) {
+            *err_out = errno;
+        }
+        return 0;
+    }
+    if (err_out != NULL) {
+        *err_out = 0;
+    }
+    return 1;
+}
+
+int32_t np_set_ack_priority(
+    int32_t fd,
+    int32_t is_v6,
+    int32_t enable,
+    int32_t *err_out
+) {
+    int tos = enable ? 0x10 : 0;
+    int rc;
+    if (is_v6) {
+        rc = setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, sizeof(tos));
+    } else {
+        rc = setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+    }
+    if (rc < 0) {
+        if (err_out != NULL) {
+            *err_out = errno;
+        }
+        return 0;
+    }
+    if (err_out != NULL) {
+        *err_out = 0;
+    }
+    return 1;
+}
+
+int32_t np_set_socket_buffers(
+    int32_t fd,
+    int32_t rcvbuf,
+    int32_t sndbuf,
+    int32_t *err_out
+) {
+    if (err_out != NULL) {
+        *err_out = 0;
+    }
+    if (rcvbuf > 0) {
+        int val = (int)rcvbuf;
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &val, sizeof(val)) < 0) {
+            if (err_out != NULL) {
+                *err_out = errno;
+            }
+            return 0;
+        }
+    }
+    if (sndbuf > 0) {
+        int val = (int)sndbuf;
+        if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &val, sizeof(val)) < 0) {
+            if (err_out != NULL) {
+                *err_out = errno;
+            }
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int32_t np_set_socket_keepalive(
+    int32_t fd,
+    int32_t idle,
+    int32_t interval,
+    int32_t count
+) {
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) < 0) {
+        return 0;
+    }
+    if (idle > 0) {
+        int v = (int)idle;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &v, sizeof(v));
+    }
+    if (interval > 0) {
+        int v = (int)interval;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &v, sizeof(v));
+    }
+    if (count > 0) {
+        int v = (int)count;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &v, sizeof(v));
+    }
+    return 1;
+}
+
+int32_t np_get_tcp_metrics(int32_t fd, struct np_tcp_metrics *out) {
+    if (out == NULL) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+
+    uint8_t buf[512];
+    socklen_t len = (socklen_t)sizeof(buf);
+    memset(buf, 0, sizeof(buf));
+    if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, buf, &len) < 0) {
+        return 0;
+    }
+    if ((size_t)len >= sizeof(struct np_tcp_conn_info_prefix)) {
+        struct np_tcp_conn_info_prefix info;
+        memcpy(&info, buf, sizeof(info));
+        out->ok = 1;
+        out->srtt_ms = info.tcpi_srtt;
+        out->rttvar_ms = info.tcpi_rttvar;
+        out->tx_retransmit = (uint32_t)info.tcpi_txretransmitbytes;
+        return 1;
+    }
+    return 0;
 }
 
 static uint32_t g_iopm_assertion_id = 0;
@@ -818,4 +779,54 @@ int32_t np_keep_awake_set(int32_t enable) {
     dlclose(iokit);
     dlclose(cf);
     return ok;
+}
+
+int32_t np_pf_natlook_v4(
+    uint32_t src_ip_be,
+    uint16_t src_port_be,
+    uint32_t dst_ip_be,
+    uint16_t dst_port_be,
+    uint32_t *orig_ip_be_out,
+    uint16_t *orig_port_be_out
+) {
+    if (orig_ip_be_out == NULL || orig_port_be_out == NULL) {
+        return 0;
+    }
+
+    int fd = open("/dev/pf", O_RDWR);
+    if (fd < 0) {
+        fd = open("/dev/pf", O_RDONLY);
+    }
+    if (fd < 0) {
+        return 0;
+    }
+
+    const uint8_t dirs[3] = { NP_PF_OUT, NP_PF_IN, NP_PF_INOUT };
+    struct np_pfioc_natlook nl;
+    int found = 0;
+
+    for (size_t i = 0; i < 3; i++) {
+        memset(&nl, 0, sizeof(nl));
+        nl.af = AF_INET;
+        nl.proto = IPPROTO_TCP;
+        nl.direction = dirs[i];
+        nl.saddr.pfa.v4.s_addr = src_ip_be;
+        nl.daddr.pfa.v4.s_addr = dst_ip_be;
+        nl.sxport.port = src_port_be;
+        nl.dxport.port = dst_port_be;
+
+        if (ioctl(fd, NP_DIOCNATLOOK, &nl) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    close(fd);
+
+    if (!found) {
+        return 0;
+    }
+
+    *orig_ip_be_out = nl.rdaddr.pfa.v4.s_addr;
+    *orig_port_be_out = nl.rdxport.port;
+    return 1;
 }
