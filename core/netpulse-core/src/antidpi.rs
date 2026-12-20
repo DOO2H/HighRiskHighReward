@@ -1,216 +1,218 @@
-use crate::config::{AntiDpiConfig, AntiDpiMode};
+use crate::config::{AntiDpiConfig, AntiDpiMode, TtlConfig};
+use crate::darwin;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::{sleep, Duration};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsSniInfo {
     pub hostname: String,
-    pub sni_payload_offset: usize,
+    pub hostname_offset: usize,
+    pub hostname_len: usize,
 }
 
 pub fn parse_tls_client_hello_sni(data: &[u8]) -> Option<TlsSniInfo> {
-    if data.len() < 43 || data[0] != 0x16 {
+    if data.len() < 43 || data[0] != 0x16 || data[5] != 0x01 {
         return None;
     }
-    let rec_len = u16::from_be_bytes([data[3], data[4]]) as usize;
-    let payload_end = (5 + rec_len).min(data.len());
-    let payload = &data[5..payload_end];
+    let record_len = u16::from_be_bytes([data[3], data[4]]) as usize;
+    let end = (5 + record_len).min(data.len());
+    let mut pos = 5 + 4 + 2 + 32; // record(5) + handshake(4) + version(2) + random(32)
+    if pos >= end {
+        return None;
+    }
 
-    if payload.len() < 38 || payload[0] != 0x01 {
+    let session_id_len = data[pos] as usize;
+    pos += 1 + session_id_len;
+    if pos + 2 > end {
         return None;
     }
 
-    let mut pos = 4 + 2 + 32;
-    if pos >= payload.len() {
+    let cipher_suites_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+    pos += 2 + cipher_suites_len;
+    if pos + 1 > end {
         return None;
     }
-    let sid_len = payload[pos] as usize;
-    pos += 1 + sid_len;
-    if pos + 2 > payload.len() {
-        return None;
-    }
-    let cs_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
-    pos += 2 + cs_len;
-    if pos + 1 > payload.len() {
-        return None;
-    }
-    let comp_len = payload[pos] as usize;
+
+    let comp_len = data[pos] as usize;
     pos += 1 + comp_len;
-    if pos + 2 > payload.len() {
+    if pos + 2 > end {
         return None;
     }
-    let ext_total_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
+
+    let ext_total_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
     pos += 2;
-    let ext_end = (pos + ext_total_len).min(payload.len());
+    let ext_end = (pos + ext_total_len).min(end);
 
     while pos + 4 <= ext_end {
-        let ext_type = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
-        let ext_len = u16::from_be_bytes([payload[pos + 2], payload[pos + 3]]) as usize;
+        let ext_type = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        let ext_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
         pos += 4;
         if pos + ext_len > ext_end {
             break;
         }
         if ext_type == 0x0000 && ext_len >= 5 {
-            let list_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
-            let mut sp = pos + 2;
-            let sp_end = (sp + list_len).min(pos + ext_len);
-            while sp + 3 <= sp_end {
-                let name_type = payload[sp];
-                let name_len = u16::from_be_bytes([payload[sp + 1], payload[sp + 2]]) as usize;
-                sp += 3;
-                if sp + name_len > sp_end {
-                    break;
-                }
-                if name_type == 0x00 {
-                    let host = String::from_utf8_lossy(&payload[sp..sp + name_len]).to_string();
+            let mut s_pos = pos + 2; // skip server_name_list_length
+            while s_pos + 3 <= pos + ext_len {
+                let name_type = data[s_pos];
+                let name_len = u16::from_be_bytes([data[s_pos + 1], data[s_pos + 2]]) as usize;
+                s_pos += 3;
+                if name_type == 0x00 && s_pos + name_len <= pos + ext_len {
+                    let hostname = String::from_utf8_lossy(&data[s_pos..s_pos + name_len])
+                        .trim()
+                        .to_ascii_lowercase();
                     return Some(TlsSniInfo {
-                        hostname: host,
-                        sni_payload_offset: sp,
+                        hostname,
+                        hostname_offset: s_pos,
+                        hostname_len: name_len,
                     });
                 }
-                sp += name_len;
+                s_pos += name_len;
             }
         }
         pos += ext_len;
     }
+
     None
 }
 
 pub fn parse_http_host(data: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(data).ok()?;
-    let methods = [
-        "GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ", "CONNECT ",
-    ];
-    if !methods.iter().any(|m| text.starts_with(m)) {
-        return None;
-    }
-    for line in text.split("\r\n").skip(1) {
+    for line in text.lines() {
         if line.is_empty() {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("host") {
-                let trimmed = v.trim();
-                let host = trimmed.split(':').next().unwrap_or(trimmed);
-                if !host.is_empty() {
-                    return Some(host.to_string());
-                }
+                let host = v.trim();
+                let no_port = host.split(':').next().unwrap_or(host);
+                return Some(no_port.to_ascii_lowercase());
             }
         }
     }
     None
 }
 
-pub fn split_tls_records(data: &[u8], split_points: &[usize]) -> Vec<Vec<u8>> {
-    if data.len() < 6 || data[0] != 0x16 {
-        return vec![data.to_vec()];
-    }
-    let rec_len = u16::from_be_bytes([data[3], data[4]]) as usize;
-    if 5 + rec_len > data.len() {
-        return vec![data.to_vec()];
-    }
-
-    let ver_hi = data[1];
-    let ver_lo = data[2];
-    let payload = &data[5..5 + rec_len];
-    let trailing = &data[5 + rec_len..];
-
-    let mut cuts: Vec<usize> = split_points
-        .iter()
-        .copied()
-        .filter(|&p| p > 0 && p < payload.len())
-        .collect();
-    cuts.sort_unstable();
-    cuts.dedup();
-
-    if cuts.is_empty() {
-        return vec![data.to_vec()];
-    }
-
-    let mut chunks = Vec::with_capacity(cuts.len() + 2);
-    let mut prev = 0usize;
-    for cut in cuts {
-        let part = &payload[prev..cut];
-        let mut rec = Vec::with_capacity(5 + part.len());
-        rec.push(0x16);
-        rec.push(ver_hi);
-        rec.push(ver_lo);
-        rec.extend_from_slice(&(part.len() as u16).to_be_bytes());
-        rec.extend_from_slice(part);
-        chunks.push(rec);
-        prev = cut;
-    }
-    if prev < payload.len() {
-        let part = &payload[prev..];
-        let mut rec = Vec::with_capacity(5 + part.len());
-        rec.push(0x16);
-        rec.push(ver_hi);
-        rec.push(ver_lo);
-        rec.extend_from_slice(&(part.len() as u16).to_be_bytes());
-        rec.extend_from_slice(part);
-        chunks.push(rec);
-    }
-    if !trailing.is_empty() {
-        chunks.push(trailing.to_vec());
-    }
-    chunks
-}
-
-pub fn build_desync_segments(data: &[u8], cfg: &AntiDpiConfig) -> Vec<Vec<u8>> {
-    if cfg.mode == AntiDpiMode::Off || data.is_empty() {
-        return vec![data.to_vec()];
-    }
-
-    if data[0] == 0x16 && data.len() > 10 {
-        let sni_info = parse_tls_client_hello_sni(data);
-        match cfg.mode {
-            AntiDpiMode::Off => return vec![data.to_vec()],
-            AntiDpiMode::TlsRecordSplit => {
-                let cut = sni_info
-                    .as_ref()
-                    .map(|s| s.sni_payload_offset + (s.hostname.len() / 2).max(1))
-                    .unwrap_or(cfg.split_pos.max(2));
-                return split_tls_records(data, &[cut]);
-            }
-            AntiDpiMode::TlsMultiSplit | AntiDpiMode::Aggressive => {
-                let mut cuts = vec![cfg.split_pos.max(1)];
-                if let Some(sni) = sni_info {
-                    cuts.push(sni.sni_payload_offset);
-                    cuts.push(sni.sni_payload_offset + (sni.hostname.len() / 2).max(1));
-                }
-                return split_tls_records(data, &cuts);
-            }
-            AntiDpiMode::TcpFragment => {
-                let pos = cfg.split_pos.clamp(1, data.len().saturating_sub(1).max(1));
-                if pos < data.len() {
-                    return vec![data[..pos].to_vec(), data[pos..].to_vec()];
-                }
-            }
-        }
-    }
-
-    if cfg.http_host_split && parse_http_host(data).is_some() {
-        if let Some(idx) = find_subslice_ascii_case(data, b"\r\nhost:") {
-            let cut = (idx + 5).min(data.len().saturating_sub(1));
-            if cut > 0 && cut < data.len() {
-                return vec![data[..cut].to_vec(), data[cut..].to_vec()];
-            }
-        }
-    }
-
-    vec![data.to_vec()]
-}
-
-fn find_subslice_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
-    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+pub fn split_tls_record_payload(record: &[u8], split_at_payload: usize) -> Option<Vec<Vec<u8>>> {
+    if record.len() < 10 || record[0] != 0x16 {
         return None;
     }
-    for i in 0..=haystack.len() - needle_lower.len() {
-        if haystack[i..i + needle_lower.len()]
-            .iter()
-            .zip(needle_lower.iter())
-            .all(|(a, b)| a.to_ascii_lowercase() == *b)
-        {
+    let rec_len = u16::from_be_bytes([record[3], record[4]]) as usize;
+    if 5 + rec_len > record.len() || rec_len < 4 {
+        return None;
+    }
+    let payload = &record[5..5 + rec_len];
+    let cut = split_at_payload.clamp(1, payload.len() - 1);
+    let p1 = &payload[..cut];
+    let p2 = &payload[cut..];
+
+    let mut r1 = Vec::with_capacity(5 + p1.len());
+    r1.extend_from_slice(&[record[0], record[1], record[2]]);
+    r1.extend_from_slice(&(p1.len() as u16).to_be_bytes());
+    r1.extend_from_slice(p1);
+
+    let mut r2 = Vec::with_capacity(5 + p2.len() + (record.len() - (5 + rec_len)));
+    r2.extend_from_slice(&[record[0], record[1], record[2]]);
+    r2.extend_from_slice(&(p2.len() as u16).to_be_bytes());
+    r2.extend_from_slice(p2);
+    if record.len() > 5 + rec_len {
+        r2.extend_from_slice(&record[5 + rec_len..]);
+    }
+
+    Some(vec![r1, r2])
+}
+
+pub fn split_tls_record_multi(record: &[u8], chunk_sizes: &[usize]) -> Option<Vec<Vec<u8>>> {
+    if record.len() < 12 || record[0] != 0x16 {
+        return None;
+    }
+    let rec_len = u16::from_be_bytes([record[3], record[4]]) as usize;
+    if 5 + rec_len > record.len() || rec_len < 6 {
+        return None;
+    }
+    let payload = &record[5..5 + rec_len];
+    let mut out = Vec::new();
+    let mut off = 0usize;
+
+    for &sz in chunk_sizes {
+        if off >= payload.len() {
+            break;
+        }
+        let end = (off + sz.max(1)).min(payload.len());
+        let part = &payload[off..end];
+        let mut r = Vec::with_capacity(5 + part.len());
+        r.extend_from_slice(&[record[0], record[1], record[2]]);
+        r.extend_from_slice(&(part.len() as u16).to_be_bytes());
+        r.extend_from_slice(part);
+        out.push(r);
+        off = end;
+    }
+
+    if off < payload.len() {
+        let part = &payload[off..];
+        let mut r = Vec::with_capacity(5 + part.len());
+        r.extend_from_slice(&[record[0], record[1], record[2]]);
+        r.extend_from_slice(&(part.len() as u16).to_be_bytes());
+        r.extend_from_slice(part);
+        out.push(r);
+    }
+
+    if record.len() > 5 + rec_len {
+        out.push(record[5 + rec_len..].to_vec());
+    }
+
+    Some(out)
+}
+
+pub fn plan_antidpi_segments(data: &[u8], cfg: &AntiDpiConfig) -> Vec<Vec<u8>> {
+    if data.is_empty() || cfg.mode == AntiDpiMode::Off {
+        return vec![data.to_vec()];
+    }
+
+    if let Some(sni) = parse_tls_client_hello_sni(data) {
+        let sni_mid_payload = sni
+            .hostname_offset
+            .saturating_sub(5)
+            .saturating_add((sni.hostname_len / 2).max(1));
+
+        match cfg.mode {
+            AntiDpiMode::Off => vec![data.to_vec()],
+            AntiDpiMode::TcpFragment => {
+                let cut = (sni.hostname_offset + (sni.hostname_len / 2).max(1))
+                    .min(data.len().saturating_sub(1))
+                    .max(1);
+                vec![data[..cut].to_vec(), data[cut..].to_vec()]
+            }
+            AntiDpiMode::TlsRecordSplit => split_tls_record_payload(data, sni_mid_payload)
+                .unwrap_or_else(|| vec![data.to_vec()]),
+            AntiDpiMode::TlsMultiSplit => {
+                let p1 = cfg.split_pos.max(1);
+                let p2 = sni_mid_payload.saturating_sub(p1).max(1);
+                split_tls_record_multi(data, &[p1, p2, 2]).unwrap_or_else(|| vec![data.to_vec()])
+            }
+            AntiDpiMode::Aggressive => {
+                let p1 = cfg.split_pos.max(1);
+                let p2 = sni_mid_payload.saturating_sub(p1).max(1);
+                split_tls_record_multi(data, &[p1, 2, p2, 1, 2])
+                    .unwrap_or_else(|| vec![data.to_vec()])
+            }
+        }
+    } else if cfg.http_host_split && parse_http_host(data).is_some() {
+        if let Some(pos) = find_subslice_ascii_nocase(data, b"host:") {
+            let cut = (pos + 2).min(data.len().saturating_sub(1)).max(1);
+            return vec![data[..cut].to_vec(), data[cut..].to_vec()];
+        }
+        vec![data.to_vec()]
+    } else {
+        vec![data.to_vec()]
+    }
+}
+
+fn find_subslice_ascii_nocase(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    for i in 0..=(haystack.len() - needle.len()) {
+        if haystack[i..i + needle.len()].eq_ignore_ascii_case(needle) {
             return Some(i);
         }
     }
@@ -222,10 +224,64 @@ pub async fn write_initial_with_antidpi<W: AsyncWrite + Unpin>(
     data: &[u8],
     cfg: &AntiDpiConfig,
 ) -> std::io::Result<()> {
-    let segments = build_desync_segments(data, cfg);
+    let default_ttl = TtlConfig::default();
+    write_initial_with_antidpi_and_ttl(writer, None, false, 64, data, cfg, &default_ttl, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn write_initial_with_antidpi_and_ttl<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    raw_fd: Option<i32>,
+    is_v6: bool,
+    normal_ttl: u8,
+    data: &[u8],
+    cfg: &AntiDpiConfig,
+    ttl_cfg: &TtlConfig,
+    apply_antidpi: bool,
+) -> std::io::Result<()> {
+    let segments = if apply_antidpi {
+        plan_antidpi_segments(data, cfg)
+    } else {
+        vec![data.to_vec()]
+    };
+
+    let first_seg_ttl: Option<u8> = if apply_antidpi && cfg.fake_ttl_enabled && cfg.fake_ttl_value >= 1
+    {
+        Some(cfg.fake_ttl_value)
+    } else if ttl_cfg.split_ttl_enabled && ttl_cfg.split_ttl_first_packet >= 1 {
+        Some(ttl_cfg.split_ttl_first_packet)
+    } else {
+        None
+    };
+
     for (idx, seg) in segments.iter().enumerate() {
-        writer.write_all(seg).await?;
-        writer.flush().await?;
+        let modified_ttl = if idx == 0 {
+            if let (Some(fd), Some(special_ttl)) = (raw_fd, first_seg_ttl) {
+                let _ = darwin::set_socket_ttl(fd, is_v6, special_ttl);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let write_res = writer.write_all(seg).await;
+        let flush_res = if write_res.is_ok() {
+            writer.flush().await
+        } else {
+            Ok(())
+        };
+
+        if modified_ttl {
+            if let Some(fd) = raw_fd {
+                let _ = darwin::set_socket_ttl(fd, is_v6, normal_ttl.max(1));
+            }
+        }
+
+        write_res?;
+        flush_res?;
+
         if idx + 1 < segments.len() && cfg.split_delay_ms > 0 {
             sleep(Duration::from_millis(cfg.split_delay_ms)).await;
         }
@@ -237,60 +293,60 @@ pub async fn write_initial_with_antidpi<W: AsyncWrite + Unpin>(
 mod tests {
     use super::*;
 
-    fn sample_client_hello(host: &str) -> Vec<u8> {
-        let host_bytes = host.as_bytes();
-        let sni_entry_len = 1 + 2 + host_bytes.len();
-        let sni_ext_len = 2 + sni_entry_len;
+    fn sample_client_hello(sni: &str) -> Vec<u8> {
+        let sni_b = sni.as_bytes();
+        let mut sni_ext = Vec::new();
+        let list_len = (1 + 2 + sni_b.len()) as u16;
+        sni_ext.extend_from_slice(&0x0000u16.to_be_bytes());
+        sni_ext.extend_from_slice(&(2 + list_len).to_be_bytes());
+        sni_ext.extend_from_slice(&list_len.to_be_bytes());
+        sni_ext.push(0x00);
+        sni_ext.extend_from_slice(&(sni_b.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(sni_b);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+        body.extend_from_slice(&[0xAA; 32]); // random
+        body.push(0x00); // session_id len
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher suites
+        body.extend_from_slice(&[0x01, 0x00]); // compression
+        body.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&sni_ext);
+
         let mut hs = Vec::new();
-        hs.push(0x01);
-        hs.extend_from_slice(&[0x00, 0x00, 0x00]);
-        hs.extend_from_slice(&[0x03, 0x03]);
-        hs.extend_from_slice(&[0x11; 32]);
-        hs.push(0x00);
-        hs.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
-        hs.extend_from_slice(&[0x01, 0x00]);
-        hs.extend_from_slice(&((4 + sni_ext_len) as u16).to_be_bytes());
-        hs.extend_from_slice(&[0x00, 0x00]);
-        hs.extend_from_slice(&(sni_ext_len as u16).to_be_bytes());
-        hs.extend_from_slice(&(sni_entry_len as u16).to_be_bytes());
-        hs.push(0x00);
-        hs.extend_from_slice(&(host_bytes.len() as u16).to_be_bytes());
-        hs.extend_from_slice(host_bytes);
+        hs.push(0x01); // ClientHello
+        let bl = body.len() as u32;
+        hs.extend_from_slice(&[(bl >> 16) as u8, (bl >> 8) as u8, bl as u8]);
+        hs.extend_from_slice(&body);
 
-        let hs_body_len = hs.len() - 4;
-        hs[1] = ((hs_body_len >> 16) & 0xff) as u8;
-        hs[2] = ((hs_body_len >> 8) & 0xff) as u8;
-        hs[3] = (hs_body_len & 0xff) as u8;
-
-        let mut rec = vec![0x16, 0x03, 0x01];
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&[0x16, 0x03, 0x01]);
         rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
         rec.extend_from_slice(&hs);
         rec
     }
 
     #[test]
-    fn tls_record_split_preserves_handshake_payload() {
-        let ch = sample_client_hello("example.com");
-        let sni = parse_tls_client_hello_sni(&ch).expect("sni");
-        assert_eq!(sni.hostname, "example.com");
+    fn parses_sni_and_splits_tls_record_validly() {
+        let hello = sample_client_hello("example.com");
+        let parsed = parse_tls_client_hello_sni(&hello).expect("SNI must parse");
+        assert_eq!(parsed.hostname, "example.com");
+
         let cfg = AntiDpiConfig {
-            enabled_iphone: true,
-            enabled_clients: true,
             mode: AntiDpiMode::TlsRecordSplit,
-            split_pos: 2,
-            split_delay_ms: 0,
-            http_host_split: true,
-            fake_ttl_enabled: false,
-            fake_ttl_value: 3,
+            ..Default::default()
         };
-        let segs = build_desync_segments(&ch, &cfg);
+        let segs = plan_antidpi_segments(&hello, &cfg);
         assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0][0], 0x16);
+        assert_eq!(segs[1][0], 0x16);
+
         let mut reassembled = Vec::new();
         for s in &segs {
             let l = u16::from_be_bytes([s[3], s[4]]) as usize;
-            assert_eq!(5 + l, s.len());
+            assert_eq!(s.len(), 5 + l);
             reassembled.extend_from_slice(&s[5..]);
         }
-        assert_eq!(reassembled, &ch[5..]);
+        assert_eq!(reassembled, &hello[5..]);
     }
 }
