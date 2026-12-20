@@ -2,11 +2,13 @@
 set -e
 
 if [ -x /var/jb/usr/bin/netpulse-ctl ]; then
-    /var/jb/usr/bin/netpulse-ctl --reset 2>/dev/null || true
+    /var/jb/usr/bin/netpulse-ctl --reset >/dev/null 2>&1 || true
 fi
 
-if [ -x /var/jb/bin/launchctl ]; then
-    /var/jb/bin/launchctl bootout system /var/jb/Library/LaunchDaemons/com.netpulse.daemon.plist 2>/dev/null || true
+PLIST="/var/jb/Library/LaunchDaemons/com.netpulse.daemon.plist"
+if [ -x /var/jb/bin/launchctl ] && [ -f "$PLIST" ]; then
+    /var/jb/bin/launchctl bootout system/com.netpulse.daemon >/dev/null 2>&1 || true
+    /var/jb/bin/launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
 fi
 
 exit 0
