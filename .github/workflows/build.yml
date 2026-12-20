@@ -19,7 +19,7 @@ jobs:
   build-ios-rootless:
     name: Build arm64 iOS Rootless .deb (Dopamine)
     needs: test-core
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
