@@ -1,5 +1,5 @@
-safe_standby = true
-deadman_switch_secs = 15
+safe_standby = false
+deadman_switch_secs = 0
 bypass_domains = ["push.apple.com", "init.push.apple.com", "captive.apple.com"]
 
 [proxy]
