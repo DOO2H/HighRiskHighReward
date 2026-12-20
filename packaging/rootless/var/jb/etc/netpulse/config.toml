@@ -1,0 +1,64 @@
+safe_standby = true
+deadman_switch_secs = 15
+bypass_domains = ["push.apple.com", "init.push.apple.com", "captive.apple.com"]
+
+[proxy]
+strict_proxy_enabled = false
+transparent_port = 10800
+http_proxy_port = 10808
+socks5_port = 10809
+hotspot_interface = "bridge100"
+uplink_interface = "auto"
+client_isolation = false
+block_quic_udp443 = false
+block_metered_updates = false
+
+[antidpi]
+enabled_iphone = true
+enabled_clients = true
+mode = "tls_record_split"
+split_pos = 2
+split_delay_ms = 0
+http_host_split = true
+fake_ttl_enabled = false
+fake_ttl_value = 3
+
+[ttl]
+custom_iphone_ttl_enabled = false
+iphone_ttl = 64
+custom_clients_ttl_enabled = true
+clients_ttl = 64
+split_ttl_enabled = false
+split_ttl_first_packet = 65
+
+[ipv6]
+iphone_ipv6_enabled = true
+clients_ipv6_enabled = true
+nat64_safety_guard = true
+fast_reject = true
+strip_aaaa_globally = false
+
+[performance]
+anti_lockscreen_throttle = true
+priority_qos = true
+tcp_nodelay = true
+ack_priority = true
+keepalive_idle_secs = 15
+keepalive_interval_secs = 5
+keepalive_count = 5
+rcvbuf_fast_bytes = 524288
+sndbuf_fast_bytes = 524288
+
+[dns]
+enabled = true
+listen_port = 10553
+upstream_primary = "1.1.1.1:53"
+upstream_secondary = "8.8.8.8:53"
+serve_stale = true
+block_hardcoded_doh = false
+
+[ui]
+api_bind_addr = "127.0.0.1"
+api_port = 8899
+allow_lan_dashboard = false
+lan_password = ""
