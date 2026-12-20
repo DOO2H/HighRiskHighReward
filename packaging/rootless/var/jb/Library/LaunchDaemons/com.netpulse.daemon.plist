@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.netpulse.daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/var/jb/usr/libexec/netpulse-daemon</string>
+        <string>--config</string>
+        <string>/var/jb/etc/netpulse/config.toml</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>3</integer>
+    <key>UserName</key>
+    <string>root</string>
+    <key>GroupName</key>
+    <string>wheel</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>/var/jb/var/log/netpulse/daemon.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/jb/var/log/netpulse/daemon.err.log</string>
+</dict>
+</plist>
