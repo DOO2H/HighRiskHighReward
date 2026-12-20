@@ -86,7 +86,7 @@ struct SpeedTriggerReport: Codable {
     var throttle_hint_ar: String
 }
 
-struct HostRule: Codable, Identifiable {
+struct HostRule: Codable, Identifiable, Equatable {
     var id: String { target }
     var target: String
     var blocked: Bool
@@ -101,7 +101,7 @@ struct HostRule: Codable, Identifiable {
     var bypass_antidpi: Bool
 }
 
-struct ProxyConfig: Codable {
+struct ProxyConfig: Codable, Equatable {
     var strict_proxy_enabled: Bool
     var transparent_port: UInt16
     var http_proxy_port: UInt16
@@ -113,7 +113,7 @@ struct ProxyConfig: Codable {
     var block_metered_updates: Bool
 }
 
-struct AntiDpiConfig: Codable {
+struct AntiDpiConfig: Codable, Equatable {
     var enabled_iphone: Bool
     var enabled_clients: Bool
     var mode: String
@@ -124,7 +124,7 @@ struct AntiDpiConfig: Codable {
     var fake_ttl_value: UInt8
 }
 
-struct TtlConfig: Codable {
+struct TtlConfig: Codable, Equatable {
     var custom_iphone_ttl_enabled: Bool
     var iphone_ttl: UInt8
     var custom_clients_ttl_enabled: Bool
@@ -133,7 +133,7 @@ struct TtlConfig: Codable {
     var split_ttl_first_packet: UInt8
 }
 
-struct Ipv6Config: Codable {
+struct Ipv6Config: Codable, Equatable {
     var iphone_ipv6_enabled: Bool
     var clients_ipv6_enabled: Bool
     var nat64_safety_guard: Bool
@@ -141,7 +141,7 @@ struct Ipv6Config: Codable {
     var strip_aaaa_globally: Bool
 }
 
-struct PerformanceConfig: Codable {
+struct PerformanceConfig: Codable, Equatable {
     var anti_lockscreen_throttle: Bool
     var priority_qos: Bool
     var tcp_nodelay: Bool
@@ -153,7 +153,7 @@ struct PerformanceConfig: Codable {
     var sndbuf_fast_bytes: Int32
 }
 
-struct DnsConfig: Codable {
+struct DnsConfig: Codable, Equatable {
     var enabled: Bool
     var listen_port: UInt16
     var upstream_primary: String
@@ -162,14 +162,14 @@ struct DnsConfig: Codable {
     var block_hardcoded_doh: Bool
 }
 
-struct UiConfig: Codable {
+struct UiConfig: Codable, Equatable {
     var api_bind_addr: String
     var api_port: UInt16
     var allow_lan_dashboard: Bool
     var lan_password: String
 }
 
-struct NetPulseConfig: Codable {
+struct NetPulseConfig: Codable, Equatable {
     var safe_standby: Bool
     var deadman_switch_secs: UInt64
     var proxy: ProxyConfig
@@ -181,4 +181,11 @@ struct NetPulseConfig: Codable {
     var ui: UiConfig
     var rules: [String: HostRule]
     var bypass_domains: [String]
+}
+
+struct ApiActionResponse: Codable {
+    var ok: Bool?
+    var error: String?
+    var last_pf_message: String?
+    var config: NetPulseConfig?
 }
