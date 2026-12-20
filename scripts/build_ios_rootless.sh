@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="${NETPULSE_VERSION:-1.0.0}"
+VERSION="${NETPULSE_VERSION:-1.1.0}"
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
 CC_IOS="$(xcrun --sdk iphoneos --find clang)"
 AR_IOS="$(xcrun --sdk iphoneos --find ar)"
