@@ -107,31 +107,33 @@ pub async fn run_smart_dns_server(
             };
             let current_cfg = cfg_clone.read().await.clone();
 
-            if let Some(rule) = current_cfg.match_rule(&q.qname, "") {
-                if rule.blocked {
+            if !current_cfg.safe_standby {
+                if let Some(rule) = current_cfg.match_rule(&q.qname, "") {
+                    if rule.blocked {
+                        let resp = build_nxdomain_response(&query);
+                        let _ = sock_clone.send_to(&resp, peer).await;
+                        return;
+                    }
+                    if q.qtype == 28 && rule.strip_aaaa {
+                        let resp = build_empty_noerror_response(&query);
+                        let _ = sock_clone.send_to(&resp, peer).await;
+                        return;
+                    }
+                }
+
+                if current_cfg.proxy.block_metered_updates
+                    && NetPulseConfig::is_metered_update_domain(&q.qname)
+                {
                     let resp = build_nxdomain_response(&query);
                     let _ = sock_clone.send_to(&resp, peer).await;
                     return;
                 }
-                if q.qtype == 28 && rule.strip_aaaa {
+
+                if q.qtype == 28 && current_cfg.ipv6.strip_aaaa_globally {
                     let resp = build_empty_noerror_response(&query);
                     let _ = sock_clone.send_to(&resp, peer).await;
                     return;
                 }
-            }
-
-            if current_cfg.proxy.block_metered_updates
-                && NetPulseConfig::is_metered_update_domain(&q.qname)
-            {
-                let resp = build_nxdomain_response(&query);
-                let _ = sock_clone.send_to(&resp, peer).await;
-                return;
-            }
-
-            if q.qtype == 28 && current_cfg.ipv6.strip_aaaa_globally {
-                let resp = build_empty_noerror_response(&query);
-                let _ = sock_clone.send_to(&resp, peer).await;
-                return;
             }
 
             let key = (q.qname.clone(), q.qtype);
