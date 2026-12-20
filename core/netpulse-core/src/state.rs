@@ -1,7 +1,7 @@
 use crate::config::{LintWarning, NetPulseConfig};
 use crate::darwin::CapabilityReport;
 use crate::geoip::GeoInfo;
-use crate::speedtest::SpeedTriggerReport;
+use crate::speedtest::SpeedTestReport as SpeedTriggerReport;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
