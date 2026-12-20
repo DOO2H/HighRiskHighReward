@@ -2,6 +2,7 @@
 set -e
 
 mkdir -p /var/jb/etc/netpulse /var/jb/var/log/netpulse
+chmod 755 /var/jb/etc/netpulse /var/jb/var/log/netpulse 2>/dev/null || true
 chmod 755 /var/jb/usr/libexec/netpulse-daemon /var/jb/usr/bin/netpulse-ctl /var/jb/usr/bin/netpulse-probe 2>/dev/null || true
 
 if [ -x /var/jb/usr/bin/uicache ]; then
@@ -9,8 +10,16 @@ if [ -x /var/jb/usr/bin/uicache ]; then
 fi
 
 if [ -x /var/jb/bin/launchctl ]; then
+    /var/jb/bin/launchctl bootout system/com.netpulse.daemon 2>/dev/null || true
     /var/jb/bin/launchctl bootout system /var/jb/Library/LaunchDaemons/com.netpulse.daemon.plist 2>/dev/null || true
+fi
+
+killall -9 netpulse-daemon 2>/dev/null || true
+sleep 1
+
+if [ -x /var/jb/bin/launchctl ]; then
     /var/jb/bin/launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.netpulse.daemon.plist 2>/dev/null || true
+    /var/jb/bin/launchctl kickstart -k system/com.netpulse.daemon 2>/dev/null || true
 fi
 
 exit 0
